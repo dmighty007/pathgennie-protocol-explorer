@@ -13,11 +13,25 @@ imports nothing from the example scripts in `..`; only the `pathgennie` and
 ./run.sh --help
 ```
 
-**Requirements.** The app imports the `pathgennie` and `pathrefinement` packages of a
-PathGennie checkout. Inside the checkout (`examples/refinement_protocol/protocol_web`) it
-finds them itself; elsewhere set `PATHGENNIE_SOURCE=/path/to/PathGennie`. Tests:
-`python -m pytest tests/` (the Wolfe–Quapp protocol test is skipped outside the checkout,
-because it compares against the example YAML files there).
+## Install
+
+The app needs Python ≥ 3.11 with OpenMM, PyTorch, SciPy and the `pathgennie` and
+`pathrefinement` packages of [PathGennie](https://github.com/TeamSuman/PathGennie)
+(both ship in its wheel):
+
+```bash
+conda create -n pathgennie -c conda-forge python=3.11 openmm pytorch scipy pyyaml
+conda activate pathgennie
+pip install "git+https://github.com/TeamSuman/PathGennie"
+git clone https://github.com/dmighty007/pathgennie-protocol-explorer
+cd pathgennie-protocol-explorer && ./run.sh --open
+```
+
+To run against a PathGennie checkout instead of the installed package, set
+`PATHGENNIE_SOURCE=/path/to/PathGennie` (a copy placed at
+`PathGennie/examples/refinement_protocol/protocol_web` finds its checkout by itself).
+Tests: `python -m pytest tests/`. The Wolfe–Quapp protocol test compares against example
+YAML files of the PathGennie development tree and is skipped where they are absent.
 
 `run.sh` finds a Python with OpenMM, NumPy, PyYAML and PyTorch (`PATHGENNIE_PYTHON`,
 the active conda env, then `~/Soft/miniconda3/envs/pathgennie`), checks that it

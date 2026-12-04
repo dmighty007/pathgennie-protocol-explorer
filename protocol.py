@@ -14,10 +14,11 @@ import sys
 
 import numpy as np
 
-# The PathGennie checkout that provides pathgennie/ and pathrefinement/: PATHGENNIE_SOURCE, else the
-# checkout this folder sits in (soft/PathGennie/examples/refinement_protocol/protocol_web).
+# pathgennie and pathrefinement come from PATHGENNIE_SOURCE (a checkout of
+# https://github.com/TeamSuman/PathGennie), else from the checkout this folder sits in
+# (PathGennie/examples/refinement_protocol/protocol_web), else from the installed package.
 SOURCE = Path(os.environ.get('PATHGENNIE_SOURCE') or Path(__file__).resolve().parents[3])
-if str(SOURCE) not in sys.path:
+if (SOURCE / 'pathgennie').is_dir() and str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 
 import openmm as mm

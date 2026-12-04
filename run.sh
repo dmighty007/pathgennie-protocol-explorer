@@ -8,8 +8,8 @@
 #                                 run a configuration exported from the app, no browser;
 #                                 results land in runs/<id>/ and appear in the app's run list
 #
-# PATHGENNIE_PYTHON selects the interpreter (needs OpenMM, NumPy, PyYAML, PyTorch).
-# PATHGENNIE_SOURCE points to a PathGennie checkout when this folder is not inside one.
+# PATHGENNIE_PYTHON selects the interpreter (needs OpenMM, NumPy, PyYAML, PyTorch, SciPy).
+# PATHGENNIE_SOURCE points to a PathGennie checkout; without it the installed package is used.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -20,16 +20,16 @@ candidates=("${PATHGENNIE_PYTHON:-}" "${CONDA_PREFIX:+$CONDA_PREFIX/bin/python}"
 python=""
 for c in "${candidates[@]}"; do
   [[ -n "$c" && -x "$c" ]] || continue
-  if "$c" -c 'import openmm, numpy, yaml, torch' 2>/dev/null; then python="$c"; break; fi
+  if "$c" -c 'import openmm, numpy, yaml, torch, scipy' 2>/dev/null; then python="$c"; break; fi
 done
 if [[ -z "$python" ]]; then
-  echo "run.sh: no Python with OpenMM, NumPy, PyYAML and PyTorch found." >&2
+  echo "run.sh: no Python with OpenMM, NumPy, PyYAML, PyTorch and SciPy found." >&2
   echo "        Set PATHGENNIE_PYTHON=/path/to/python and retry." >&2
   exit 1
 fi
 # The bundled packages must import from this checkout, not a stale installed copy.
 if ! "$python" -c "import sys; sys.path.insert(0, '$here'); import protocol" 2>/dev/null; then
-  echo "run.sh: $python cannot import pathgennie/pathrefinement (set PATHGENNIE_SOURCE to a PathGennie checkout):" >&2
+  echo "run.sh: $python cannot import pathgennie/pathrefinement (pip install it, or set PATHGENNIE_SOURCE to a checkout):" >&2
   "$python" -c "import sys; sys.path.insert(0, '$here'); import protocol" >&2 || true
   exit 1
 fi
