@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PathGennie · Protocol explorer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000'/%3E%3Cpath d='M5 20c4-10 8-10 11 0s7 10 11 0' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='square'/%3E%3C/svg%3E">
+<link rel="preload" href="/vendor/plotly.min.js" as="script">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/vendor/plotly.min.js"></script>
+<script defer src="/app.js"></script>
+</head>
+<body>
+<aside id="sidebar">
+  <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M5 20c4-10 8-10 11 0s7 10 11 0"/></svg></span><span>PathGennie<small>Protocol explorer</small></span></div>
+
+  <form id="config-form" novalidate>
+    <div class="section-title">New experiment</div>
+    <label>Potential<select id="potential"><option value="muller_brown">Müller–Brown</option><option value="wolfe_quapp">Wolfe–Quapp</option><option value="three_hole">Three-hole</option></select></label>
+    <p class="formula" id="formula"></p>
+    <div class="segmented" role="group" aria-label="Preset"><button id="quick" type="button">Quick</button><button id="reference" type="button">Full</button></div>
+    <p class="hint" id="preset-note"></p>
+
+    <div class="field-grid">
+      <label>Energy scale<input name="energy_scale" type="number" step="any" min="0.001" max="100" required></label>
+      <label>Path nodes<input name="nodes" type="number" step="1" min="16" max="1000" required></label>
+      <label class="tilt">Tilt x<input name="tilt_x" type="number" step="any" min="-2" max="2"></label>
+      <label class="tilt">Tilt y<input name="tilt_y" type="number" step="any" min="-2" max="2"></label>
+      <label>Iterations<input name="iterations" type="number" min="1" max="30" required></label>
+      <label>Walkers / ensemble<input name="walkers" type="number" min="2" max="24" required></label>
+      <label class="span-2">Protocol<select id="protocol"><option value="surface">Single discovery trajectory, s-driven (Wolfe–Quapp surface example)</option><option value="whole_path">Discovery consensus, whole-path [s, z] (Müller–Brown figure)</option></select></label>
+      <label class="span-2">CV sampling<select id="cv-mode"><option value="s">Drive s only</option><option value="target">Target (s, z) from the start</option><option value="hybrid">Hybrid: escape in (s, z), then target</option></select></label>
+      <label>z cap · nm²<input name="z_cap_nm2" type="number" step="any" min="0" max="1" title="0 = off. Trials with |z| above the cap are penalised so walkers stay near the path."></label>
+      <label id="switch-field">Hybrid switch s<input name="hybrid_switch_s" type="number" step="any" min="0.05" max="0.95"></label>
+    </div>
+    <p class="hint" id="cv-note"></p>
+    <div id="guess" class="guess empty"></div>
+    <label class="check-row"><input type="checkbox" id="new-seed" checked> New random seed for each run</label>
+    <p class="estimate" id="estimate"></p>
+
+    <details><summary>Dynamics <em>OpenMM</em></summary><div class="field-grid">
+      <label class="span-2">Integrator<select id="integrator"><option value="langevin">Langevin (LangevinMiddle)</option><option value="brownian">Brownian (overdamped)</option></select></label>
+      <label>Temperature · K<input name="temperature_K" type="number" min="1" max="1500"></label>
+      <label>Discovery T · K<input name="discovery_temperature_K" type="number" min="1" max="3000"></label>
+      <label>Timestep · ps<input name="timestep_ps" type="number" step="any" min="0.000001" max="0.1"></label>
+      <label>Friction · ps⁻¹<input name="friction_per_ps" type="number" step="any" min="0.1" max="100"></label>
+      <label>Mass · Da<input name="mass_Da" type="number" min="1" max="100"></label></div></details>
+    <details><summary>Sampling &amp; path CV</summary><div class="field-grid">
+      <label>τ₁ exploration<input name="tau1" type="number" min="1" max="100"></label>
+      <label>τ₂ extension<input name="tau2" type="number" min="1" max="200"></label>
+      <label>Trials / cycle<input name="max_trial" type="number" min="1" max="40"></label>
+      <label>Cycles / walker<input name="max_cycle" type="number" min="50" max="20000"></label>
+      <label>Selection σ<input name="sigma" type="number" step="any" min="0.00000001" max="1"></label>
+      <label>λ scale<input name="lambda_scale" type="number" step="any" min="0.001" max="10"></label>
+      <label>Min. arrivals<input name="min_arrivals" type="number" min="1" max="24"></label>
+      <label>|s−1| tolerance<input name="s_tolerance" type="number" step="any" min="0.0001" max="0.1"></label>
+      <label>|z| tolerance · nm²<input name="z_tolerance_nm2" type="number" step="any" min="0.0001" max="1"></label>
+      <label>Discovery walkers<input name="discovery_walkers" type="number" min="1" max="10"></label>
+      <label>Random seed<input name="seed" type="number" min="0" max="1073741824"></label></div></details>
+    <details><summary>Smoothing &amp; consensus</summary><div class="field-grid">
+      <label>Curve images<input name="principal_images" type="number" min="16" max="750"></label>
+      <label>Smoothing λ<input name="principal_lam" type="number" step="any" min="0" max="0.4"></label>
+      <label>Curve iterations<input name="principal_iterations" type="number" min="1" max="100"></label>
+      <label>Epochs<input name="epochs" type="number" min="50" max="10000"></label>
+      <label>Hidden units<input name="hidden_dim" type="number" min="16" max="512"></label>
+      <label>Learning rate<input name="lr" type="number" step="any" min="0.000001" max="0.01"></label>
+      <label>Patience<input name="patience" type="number" min="1" max="200"></label>
+      <label>Smoothness weight<input name="smoothness_weight" type="number" step="any" min="0" max="1"></label>
+      <label>Consensus<select id="consensus-mode"><option value="median">Median</option><option value="mean">Mean</option></select></label>
+      <label>Consensus from<select id="channel"><option value="largest">Largest channel</option><option value="all">All arrivals</option></select></label>
+      <label>Channel gap · nm<input name="channel_gap_nm" type="number" step="any" min="0.02" max="2" title="Curves whose mean separation exceeds this belong to different channels"></label></div></details>
+    <details><summary>Endpoints <em>nm</em></summary><div class="field-grid">
+      <label>Start x<input id="start-x" type="number" step="any"></label>
+      <label>Start y<input id="start-y" type="number" step="any"></label>
+      <label>End x<input id="end-x" type="number" step="any"></label>
+      <label>End y<input id="end-y" type="number" step="any"></label></div></details>
+    <details><summary>Final relaxation <em>ZTS</em></summary><div class="field-grid">
+      <label>Images<input name="zts_images" type="number" min="16" max="750"></label>
+      <label>Step size<input name="zts_dt" type="number" step="any" min="0.0000001" max="0.001"></label>
+      <label>Max. iterations<input name="zts_iterations" type="number" min="1" max="20000"></label>
+      <label>Tolerance · nm<input name="zts_tolerance" type="number" step="any" min="0.0000000001" max="0.01"></label></div></details>
+
+    <div class="run-actions">
+      <button class="primary" id="run" type="submit">Run protocol</button>
+      <button id="stop" type="button" disabled>Stop</button>
+    </div>
+    <p class="hint small">Real OpenMM sampling, CPU neural fitting, one run at a time. Settings apply to the next run only.</p>
+  </form>
+</aside>
+
+<main>
+  <header class="topbar">
+    <div class="title-block">
+      <div class="eyebrow" id="source-tag">Recorded run</div>
+      <h1 id="run-title">Loading…</h1>
+      <p id="run-subtitle"></p>
+    </div>
+    <div class="top-actions">
+      <select id="saved" aria-label="Choose a run to display"></select>
+      <button id="present" type="button" title="Presentation mode (P)">Present</button>
+      <button id="download-config" type="button" title="Save the form settings; run headless with ./run.sh --batch">Export config</button>
+      <a id="download-run" class="button disabled" href="#">Download data</a>
+    </div>
+  </header>
+
+  <section id="live" class="live" hidden aria-live="polite">
+    <div class="live-text"><span class="pulse"></span><strong id="live-title"></strong><span id="live-detail"></span></div>
+    <div class="progress"><div id="progress-bar"></div></div>
+  </section>
+  <div id="error" class="error" role="alert" hidden></div>
+
+  <nav class="timeline" aria-label="Protocol stage">
+    <div class="timeline-label"><span>Stage</span><small>← → keys</small></div>
+    <div id="stages" class="stages"></div>
+  </nav>
+
+  <section class="metrics">
+    <div><span>Arrived walkers</span><strong id="m-arrivals">—</strong><small id="m-arrivals-note"></small></div>
+    <div><span>Consensus barrier</span><strong id="m-barrier">—</strong><small id="m-barrier-note"></small></div>
+    <div><span>Max. node update</span><strong id="m-update">—</strong><small id="m-update-note"></small></div>
+    <div><span>Relaxed (ZTS) barrier</span><strong id="m-zts">—</strong><small id="m-zts-note"></small></div>
+  </section>
+
+  <section class="card surface-card">
+    <div class="surface-main">
+      <div class="card-head">
+        <div><h2><span class="fig">Fig. 1</span>Walkers on the energy surface</h2><p id="surface-caption"></p></div>
+        <div class="head-tools">
+          <button id="probe" type="button" title="Probe: draw an initial path on the surface with the mouse (D). The next run starts from it instead of discovery.">✎ Draw initial path</button>
+          <div class="segmented light" role="group" aria-label="Surface view"><button id="view-2d" type="button">2D</button><button id="view-3d" type="button">3D</button></div>
+        </div>
+      </div>
+      <div id="surface-plot" class="plot surface" aria-label="Potential energy surface with walkers and paths"></div>
+      <div class="playback">
+        <button id="play" type="button" aria-label="Play walker progress">▶</button>
+        <input id="time" type="range" min="0" max="1000" value="1000" aria-label="Trajectory progress">
+        <output id="time-label">100%</output>
+      </div>
+    </div>
+    <div class="surface-side">
+      <h3>Layers</h3>
+      <div id="layers" class="layers"></div>
+      <h3>Walkers <small id="walker-count"></small></h3>
+      <div id="walkers" class="walker-list" role="listbox" aria-label="Walkers"></div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <article class="card">
+      <div class="card-head"><div><h2><span class="fig">Fig. 2</span>From trajectory to path</h2><p>Raw walker → principal curve → neural consensus</p></div></div>
+      <div id="smoothing-plot" class="plot half" aria-label="Raw and smoothed trajectories"></div>
+      <div class="blend"><label for="blend">Raw</label><input id="blend" type="range" min="0" max="100" value="100"><label for="blend">Smoothed</label></div>
+    </article>
+    <article class="card">
+      <div class="card-head"><div><h2><span class="fig">Fig. 3</span>Energy along the path</h2><p>V − V(start) against normalised arc length</p></div></div>
+      <div id="energy-plot" class="plot half" aria-label="Potential energy profiles"></div>
+      <p class="note" id="energy-note"></p>
+    </article>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><div><h2><span class="fig">Fig. 4</span>Convergence</h2><p>Node movement per iteration and the barrier of each consensus path. Click a point to inspect that stage.</p></div></div>
+    <div id="history-plot" class="plot history" aria-label="Refinement history"></div>
+  </section>
+
+  <footer>
+    <details><summary>What the stages are</summary>
+      <p><b>Discovery</b> targets the end point in (x, y) (τ₁=5, τ₂=2, 20 trials, σ=0.1, arrival within 0.15 nm); its arrivals are smoothed into the initial path. <b>Initial guess</b> replaces discovery when a path is drawn on the surface (✎ Draw initial path): it is joined to the start and end, resampled to the path nodes and used as the first driving path.
+      Two protocols. <b>Wolfe–Quapp surface example</b> (../surface_generation.yaml, ../surface.yaml): discovery runs one PathGennie trajectory at the discovery temperature (τ₁=2, τ₂=4, 10 trials, σ=0.1, arrival within 0.12 nm) and that trajectory, resampled, is the initial path; refinement walkers drive s → 1 only (arrival |s−1| ≤ tolerance), λ scale 0.3, median consensus; dynamics are Brownian, the same update as the toy engine. The route found depends on the random discovery trajectory. <b>Müller–Brown figure</b>: the discovery walkers' consensus is the initial path.
+      <b>Iteration k</b> samples walkers with the whole-path CV [s, z] of the previous path: driving s only, targeting [1, 0] from the start, or (hybrid) escaping until s ≥ the switch and then targeting [1, 0]; full OpenMM states pass between phases; no stochastic resetting. With a z cap, trials with |z| above the cap lose 100 progress units per nm² of excess, so selection keeps walkers inside the tube (the unbiased τ₂ segment can overshoot slightly; each walker's max |z| is listed). Each arrival is then smoothed with a principal curve and a mean or median neural consensus is fitted, optionally only to the most populated channel (smoothed curves are clustered by mean separation, cut at the channel gap) so that two routes are never averaged into a path over the ridge between them; walkers of other channels are drawn dashed. In the Müller–Brown protocol the first CV ensemble uses τ₁=5, τ₂=10, 5 trials and near-greedy σ=10⁻⁶; all other ensembles use the sidebar settings.
+      <b>Final check</b> drives a last ensemble with the final path's CV; it feeds no consensus. <b>ZTS</b> relaxes the final consensus on the potential (zero-temperature string).
+      Capped walkers are shown but never enter a consensus. Energies are potential energies, not free energies. Playback is normalised trajectory progress, not physical time. The browser shows downsampled curves; full arrays are in the run files.</p>
+    </details>
+  </footer>
+</main>
+</body>
+</html>
