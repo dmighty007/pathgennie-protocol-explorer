@@ -1,29 +1,86 @@
 # PathGennie protocol explorer
 
-A standalone local app for the PathGennie path-refinement protocol on 2D model
-potentials: real OpenMM sampling, principal-curve smoothing, a PyTorch mean
-consensus and a final zero-temperature string (ZTS). It needs no notebook and
-imports nothing from the example scripts in `..`; only the `pathgennie` and
-`pathrefinement` packages of this checkout.
+An app for the PathGennie path-refinement protocol on 2D model potentials:
+adaptive PathGennie sampling, principal-curve smoothing, a neural mean/median
+consensus and a final zero-temperature string (ZTS). **Everything runs in the
+browser**: the numerics are plain JavaScript in `static/lib/`, a run executes in a
+Web Worker and runs are kept in the browser's IndexedDB. There is no Python,
+OpenMM, PyTorch or PathGennie dependency.
 
 ```bash
-./run.sh            # http://127.0.0.1:8765 (the next free port if that one is taken)
+./run.sh            # serve static/ on http://127.0.0.1:8765 (the next free port if that one is taken)
 ./run.sh --open     # also open the default browser
-./run.sh --batch my-config.json [--out DIR]   # headless run of an exported configuration
+./run.sh --batch my-config.json [--out run.json]   # headless run of an exported configuration (Node.js or gjs)
 ./run.sh --help
 ```
 
-**Requirements.** The app imports the `pathgennie` and `pathrefinement` packages of a
-PathGennie checkout. Inside the checkout (`examples/refinement_protocol/protocol_web`) it
-finds them itself; elsewhere set `PATHGENNIE_SOURCE=/path/to/PathGennie`. Tests:
-`python -m pytest tests/` (the Wolfe–Quapp protocol test is skipped outside the checkout,
-because it compares against the example YAML files there).
+`run.sh` only serves the `static/` folder (with `python3 -m http.server`, else
+`npx http-server`): module workers do not run from `file://`. Any static file host
+works, including GitHub Pages, since all paths are relative. Plotly 3.0.1 is
+bundled under its MIT licence, so the app works offline.
 
-`run.sh` finds a Python with OpenMM, NumPy, PyYAML and PyTorch (`PATHGENNIE_PYTHON`,
-the active conda env, then `~/Soft/miniconda3/envs/pathgennie`), checks that it
-imports PathGennie from this checkout, and pins BLAS/OpenMP to one thread. Nothing
-needs installing; Plotly 3.0.1 is bundled under its MIT licence, so the app works
-offline.
+Tests: `node tests/test.js` or `gjs -m tests/test.js` (an argument runs only the tests
+whose name contains it).
+
+### What replaced what
+
+`static/lib/numerics.js` ports the PathGennie pieces the protocol used
+([TeamSuman/PathGennie](https://github.com/TeamSuman/PathGennie)), and what OpenMM,
+PyTorch, NumPy and SciPy did for them:
+
+| Python | JavaScript |
+|---|---|
+| `pathgennie.core.driver.PathGennieDriver` (parallel scheme), `selection.selection_probs` | `runDriver`, `selectionProbs` |
+| `pathgennie.core.progress.TargetMetric`, `EscapeMetric` | `targetMetric`, `escapeMetric` |
+| `OpenMMEngine` + OpenMM `LangevinMiddleIntegrator` / `BrownianIntegrator` | `Engine` (same update rules, analytic forces) |
+| `pathrefinement.pathcv.PathCV` | `PathCV` |
+| `pathrefinement.principal_curve.PrincipalCurve` | `PrincipalCurve` |
+| `pathrefinement.ensemblerefiner.EnsemblePathRefinerFast` (PyTorch) | `EnsemblePathRefiner` (same network, PyTorch's initialisation, Adam, hand-written back-propagation) |
+| `MullerBrownPotential`, SciPy average-linkage clustering | `makePotential`, `channels` |
+
+`static/lib/model.js` is the former `model.py` (configuration, validation, the
+protocol driver, page payloads). The algorithms, settings and seeds per walker and
+ensemble are the same; the random streams are not NumPy's or OpenMM's, so a seed
+gives a different (but reproducible) run than the Python app. Unlike the Python app,
+runs are reproducible from their seed (in the same JavaScript engine). The OpenMM system's stiff z confinement is
+gone: the potential is separable, so z never affected (x, y).
+
+**Speed.** Sampling is fast; the neural consensus dominates. Both presets use 64 hidden
+units (the Python app's Full preset used 512, about 1 s per epoch here: hours per run). On
+one 2 GHz laptop core a fit then takes about 15 ms per epoch, so a Full fit (up to 5000
+epochs) takes up to about 75 s, and a Full run of 11 fits about a quarter of an hour.
+Faster CPUs scale this down. The recorded demo run keeps its 512 in its configuration.
+
+### Consensus fit options
+
+*Smoothing & consensus* has three experimental settings; the defaults are PathGennie's network.
+
+**Consensus fit: Direct solve** replaces the network by a penalised curve fitted to the same
+targets (the weighted consensus points, pinned endpoints) with one banded linear solve:
+milliseconds instead of a minute per fit, and the same curve for the same input. Its
+**Direct smoothing** weight must be far above the network's own smoothness weight: the
+network, stopped at its epoch limit, smooths much more than its loss asks for, and the
+exact minimum of that loss follows the noise in the consensus points (2–38 % longer paths;
+Müller–Brown barriers of 84–101 kJ/mol instead of about 75.6; two of three Wolfe–Quapp runs
+stopped for lack of arrivals). The defaults, 3·10⁵ for the whole-path protocol and 3·10³ for
+the Wolfe–Quapp surface protocol, come from a Quick-preset comparison (3 seeds per
+potential, each run with the network and with the direct solve). The table gives the final
+consensus barrier minus the ZTS barrier, in kJ/mol, as a measure of how far the consensus
+path is from the minimum energy path. Every run converged with every walker arriving.
+
+| | network | direct 3·10³ | direct 3·10⁴ | direct 3·10⁵ | run time, network → direct |
+|---|---|---|---|---|---|
+| Müller–Brown | 8.0–8.3 | 5.3–7.7 | 4.8–5.1 | 8.0–8.4 | 74–84 s → 1–2 s |
+| three-hole | 1.2–1.9 | 1.7–2.3 | 1.7–2.2 | 1.2–1.9 | 30–55 s → 2 s |
+| Wolfe–Quapp | 0.0–0.3 | 0.0–0.2 | 0.1–1.8 | 0.6–1.3 | 136–151 s → 3–6 s |
+
+Not yet checked on the Full preset. Refitting the same ensembles, the calibrated direct solve
+stays 4–27 thousandths of a nm from the network's path, against 1–6 for the network with
+another seed: the two are different smoothers, which agree on the outcome rather than curve
+by curve.
+
+**Network start: Previous fit** starts each fit from the last one's network; most fits still
+ran to the epoch limit, so it saved no time overall.
 
 ## Using it
 
@@ -43,7 +100,7 @@ offline.
   exported JSON; stage chip *Guess*, G in the convergence plot). Redraw or Clear it from
   the sidebar. Changing the preset keeps it; changing the potential clears it.
 - **Live view.** During a run a pulsing **Live** chip follows the ensemble being
-  sampled (`runs/<id>/live.json`, rewritten at most every 0.25 s, polled every 0.4 s):
+  sampled (sent by the worker at most every 0.25 s, polled every 0.4 s):
   the driving path, every finished walker, and the walker in flight with its head
   marker, on the 2D or 3D surface. *Smooth live trajectories* (on by default) shows
   finished arrivals as their principal curve (the same fit the consensus uses) over
@@ -65,27 +122,34 @@ offline.
 - **New runs.** Choose a potential and the *Quick* (minutes on one core) or *Full*
   (15 walkers, 750 nodes, 10 iterations) preset, adjust the settings, then click Run
   protocol. A live bar tracks the walkers sampled; stages appear as they finish.
-  Stop ends the worker process and keeps the partial results. One run at a time;
-  runs survive a closed browser tab and are listed in the run menu.
-- **Data.** Download data gives the run's arrays, diagnostics, config and log as a
-  zip (the reference run as JSON). Export config saves the form, for `--batch`.
+  Stop ends the run and keeps its completed stages. One run at a time per tab. A run
+  lives in its tab: closing or reloading the tab stops it (it is then listed as
+  interrupted, with its completed stages). Runs are kept in the browser's storage for
+  this site and are listed in the run menu.
+- **Data.** Download data gives the run as one JSON file: status, configuration, the
+  plotted data, and the full-resolution arrays (every walker's trajectory and report,
+  every consensus path and principal curve, the ZTS string). Export config saves the
+  form, for `--batch`.
 
 The app opens on a recorded reference run (`demo.json`: Müller–Brown, Full preset,
-10 iterations, with the analytic reference MEP). Regenerate it from a completed run
-directory with `model.import_recorded_run(run_dir, 'demo.json')`.
+10 iterations, with the analytic reference MEP), recorded with the earlier Python/OpenMM
+version of this app (`static/demo.json`).
 
 ## Protocol and units
 
 Coordinates nm, energy kJ/mol, temperature K, time ps, friction ps⁻¹, mass Da.
-OpenMM (Reference platform; `LangevinMiddleIntegrator`, or `BrownianIntegrator` for the Wolfe–Quapp protocol) integrates the potential plus
-a 50000·z² kJ/mol/nm² confinement term.
+One particle moves on the potential under the update of OpenMM's `LangevinMiddleIntegrator`
+(or, for the Wolfe–Quapp protocol, its `BrownianIntegrator`), with analytic forces. Measured
+results quoted below (barriers per seed, arrival counts, timings) come from the earlier
+Python/OpenMM version; the JavaScript runs use other random streams, so individual seeds
+differ, while the reference MEPs (computed deterministically) agree to 0.01 kJ/mol.
 
 1. **Discovery**: walkers target the end point in (x, y) (τ₁=5, τ₂=2, 20 trials,
    σ=0.1); arrival within 0.15 nm. Arrivals are smoothed into the initial path.
 2. **Iteration k**: walkers are driven with the whole-path CV [s, z] of the
    previous path. *CV sampling* chooses **Target** (default: head for [s, z] = [1, 0]
    from the start) or **Hybrid** (escape from the start in [s, z] until s ≥ the
-   switch, then target [1, 0]; full OpenMM states pass between the phases). There is
+   switch, then target [1, 0]; full states (positions and velocities) pass between the phases). There is
    no stochastic resetting. A **z cap** (default 0.05 nm², 0 = off; at least the
    arrival |z| tolerance) subtracts 100 progress units per nm² of |z| above the cap
    from a trial's score, so softmax selection keeps walkers within a tube of radius
@@ -112,11 +176,11 @@ a 50000·z² kJ/mol/nm² confinement term.
    gradients, arc-length redistribution, pinned endpoints). Its convergence flag is
    reported, never assumed.
 
-**Wolfe–Quapp follows the repo's surface example protocol** (`../surface_generation.yaml`,
-`../surface.yaml`), in physical units. Its toy energies are in units of the energy scale
+**Wolfe–Quapp follows the repo's surface example protocol** (PathGennie's `examples/refinement_protocol/surface_generation.yaml`
+and `surface.yaml`), in physical units. Its toy energies are in units of the energy scale
 E₀, and its kT values map to temperatures: refinement kT 0.3 → E₀ = k_B·300 K/0.3 =
 8.314 kJ/mol; discovery kT 1.0 → 1000 K. The toy engine is overdamped Euler–Maruyama, the
-same update as OpenMM's `BrownianIntegrator`, equal when dt/(m·γ) = 0.002/E₀
+same update as the `brownian` integrator, equal when dt/(m·γ) = 0.002/E₀
 (24.06 fs at 10 Da, 10 ps⁻¹). The z restraint is lowered to m·γ/(2·dt) so that the
 explicit step stays stable. The protocol:
 
@@ -153,8 +217,8 @@ mean of the walkers then held the path there.
 Potentials: Müller–Brown (the standard four Gaussian terms, times the energy scale);
 Wolfe–Quapp, s·(x⁴+y⁴−2x²−4y²+xy+tₓx+tᵧy); three-hole (Metzner, Schütte & Vanden-Eijnden,
 J. Chem. Phys. 125, 084110, 2006), s·(3e^(−x²−(y−⅓)²) − 3e^(−x²−(y−5/3)²) − 5e^(−(x−1)²−y²)
-− 5e^(−(x+1)²−y²) + 0.2x⁴ + 0.2(y−⅓)⁴ + tₓx + tᵧy). The NumPy energies and OpenMM forces use
-the same expressions (checked in `tests/test_protocol_web.py`).
+− 5e^(−(x+1)²−y²) + 0.2x⁴ + 0.2(y−⅓)⁴ + tₓx + tᵧy). Analytic forces are checked against
+finite differences of the energies in `tests/test.js`.
 
 **Three-hole.** Endpoints are the deep minima (∓1.048, −0.042). Two channels join them: an
 upper one over the saddles (±0.617, 1.103) through a shallow minimum (0, 1.537), barrier
@@ -174,15 +238,16 @@ arrivals at every stage; a Quick run started from the browser gave 23.58 to 23.7
 Limits: capped walkers are shown but never enter a consensus. Energies are
 potential energies, not free energies. Playback is normalised trajectory progress,
 not physical time. 3D heights above the colour range are capped for readability;
-the energy-profile plot is the quantitative comparison. The browser receives
-downsampled curves; full arrays stay in `runs/<id>/`.
+the energy-profile plot is the quantitative comparison. The plots show downsampled
+curves; Download data has the full arrays.
 
 ## Files
 
-`run.sh` launcher · `server.py` loopback HTTP server, worker processes, batch mode
-(gzip and ETag caching; the Plotly bundle is cached by the browser) · `model.py`
-potentials, configuration and validation, the protocol driver, browser payloads ·
-`protocol.py` numerical core (OpenMM engine, path CV, sampling, consensus, ZTS) ·
-`static/` interface (monochrome: layers are told apart by grey level, width and dash
-pattern) · `demo.json` recorded reference run · `runs/` your runs
-(git-ignored). The server binds to 127.0.0.1 only and refuses cross-origin POSTs.
+`run.sh` launcher (static server, batch mode) · `cli.js` headless runs (Node.js or gjs) ·
+`static/lib/numerics.js` numerical core (potentials and forces, dynamics engine, PathGennie
+driver and metrics, path CV, principal curve, neural consensus, channels, ZTS) ·
+`static/lib/model.js` configuration and validation, the protocol driver, page payloads ·
+`static/worker.js` a run in a Web Worker · `static/backend.js` run control and storage
+(IndexedDB) · `static/app.js`, `index.html`, `style.css` interface (monochrome: layers are
+told apart by grey level, width and dash pattern) · `static/demo.json` recorded reference
+run · `tests/test.js` tests.

@@ -5,10 +5,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PathGennie · Protocol explorer</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000'/%3E%3Cpath d='M5 20c4-10 8-10 11 0s7 10 11 0' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='square'/%3E%3C/svg%3E">
-<link rel="preload" href="/vendor/plotly.min.js" as="script">
-<link rel="stylesheet" href="/style.css">
-<script defer src="/vendor/plotly.min.js"></script>
-<script defer src="/app.js"></script>
+<link rel="preload" href="vendor/plotly.min.js" as="script">
+<link rel="stylesheet" href="style.css">
+<script defer src="vendor/plotly.min.js"></script>
+<script type="module" src="app.js"></script>
 </head>
 <body>
 <aside id="sidebar">
@@ -38,7 +38,7 @@
     <label class="check-row"><input type="checkbox" id="new-seed" checked> New random seed for each run</label>
     <p class="estimate" id="estimate"></p>
 
-    <details><summary>Dynamics <em>OpenMM</em></summary><div class="field-grid">
+    <details><summary>Dynamics</summary><div class="field-grid">
       <label class="span-2">Integrator<select id="integrator"><option value="langevin">Langevin (LangevinMiddle)</option><option value="brownian">Brownian (overdamped)</option></select></label>
       <label>Temperature · K<input name="temperature_K" type="number" min="1" max="1500"></label>
       <label>Discovery T · K<input name="discovery_temperature_K" type="number" min="1" max="3000"></label>
@@ -67,6 +67,9 @@
       <label>Patience<input name="patience" type="number" min="1" max="200"></label>
       <label>Smoothness weight<input name="smoothness_weight" type="number" step="any" min="0" max="1"></label>
       <label>Consensus<select id="consensus-mode"><option value="median">Median</option><option value="mean">Mean</option></select></label>
+      <label>Consensus fit<select id="consensus-fit" title="Neural: PathGennie's network, trained by Adam. Direct: the same objective (weighted misfit + smoothness, pinned ends) solved exactly, in milliseconds."><option value="neural">Neural network</option><option value="spline">Direct solve</option></select></label>
+      <label>Network start<select id="network-init" title="Warm: start each fit from the previous fit's network (fewer epochs). Random: fresh weights each fit, as in PathGennie."><option value="random">Random</option><option value="warm">Previous fit</option></select></label>
+      <label>Direct smoothing<input name="spline_smoothing" type="number" step="any" min="0" max="100000000" title="Penalty weight of the direct solve. Calibrated: 300000 (Müller–Brown, three-hole), 3000 (Wolfe–Quapp surface protocol). 0 uses the network's smoothness weight (too rough)."></label>
       <label>Consensus from<select id="channel"><option value="largest">Largest channel</option><option value="all">All arrivals</option></select></label>
       <label>Channel gap · nm<input name="channel_gap_nm" type="number" step="any" min="0.02" max="2" title="Curves whose mean separation exceeds this belong to different channels"></label></div></details>
     <details><summary>Endpoints <em>nm</em></summary><div class="field-grid">
@@ -84,7 +87,7 @@
       <button class="primary" id="run" type="submit">Run protocol</button>
       <button id="stop" type="button" disabled>Stop</button>
     </div>
-    <p class="hint small">Real OpenMM sampling, CPU neural fitting, one run at a time. Settings apply to the next run only.</p>
+    <p class="hint small">Real sampling and neural fitting, computed in this browser tab (one run at a time; leaving the page stops it). Settings apply to the next run only.</p>
   </form>
 </aside>
 
@@ -166,10 +169,10 @@
   <footer>
     <details><summary>What the stages are</summary>
       <p><b>Discovery</b> targets the end point in (x, y) (τ₁=5, τ₂=2, 20 trials, σ=0.1, arrival within 0.15 nm); its arrivals are smoothed into the initial path. <b>Initial guess</b> replaces discovery when a path is drawn on the surface (✎ Draw initial path): it is joined to the start and end, resampled to the path nodes and used as the first driving path.
-      Two protocols. <b>Wolfe–Quapp surface example</b> (../surface_generation.yaml, ../surface.yaml): discovery runs one PathGennie trajectory at the discovery temperature (τ₁=2, τ₂=4, 10 trials, σ=0.1, arrival within 0.12 nm) and that trajectory, resampled, is the initial path; refinement walkers drive s → 1 only (arrival |s−1| ≤ tolerance), λ scale 0.3, median consensus; dynamics are Brownian, the same update as the toy engine. The route found depends on the random discovery trajectory. <b>Müller–Brown figure</b>: the discovery walkers' consensus is the initial path.
-      <b>Iteration k</b> samples walkers with the whole-path CV [s, z] of the previous path: driving s only, targeting [1, 0] from the start, or (hybrid) escaping until s ≥ the switch and then targeting [1, 0]; full OpenMM states pass between phases; no stochastic resetting. With a z cap, trials with |z| above the cap lose 100 progress units per nm² of excess, so selection keeps walkers inside the tube (the unbiased τ₂ segment can overshoot slightly; each walker's max |z| is listed). Each arrival is then smoothed with a principal curve and a mean or median neural consensus is fitted, optionally only to the most populated channel (smoothed curves are clustered by mean separation, cut at the channel gap) so that two routes are never averaged into a path over the ridge between them; walkers of other channels are drawn dashed. In the Müller–Brown protocol the first CV ensemble uses τ₁=5, τ₂=10, 5 trials and near-greedy σ=10⁻⁶; all other ensembles use the sidebar settings.
+      Two protocols. <b>Wolfe–Quapp surface example</b> (PathGennie's surface_generation.yaml and surface.yaml): discovery runs one PathGennie trajectory at the discovery temperature (τ₁=2, τ₂=4, 10 trials, σ=0.1, arrival within 0.12 nm) and that trajectory, resampled, is the initial path; refinement walkers drive s → 1 only (arrival |s−1| ≤ tolerance), λ scale 0.3, median consensus; dynamics are Brownian, the same update as the toy engine. The route found depends on the random discovery trajectory. <b>Müller–Brown figure</b>: the discovery walkers' consensus is the initial path.
+      <b>Iteration k</b> samples walkers with the whole-path CV [s, z] of the previous path: driving s only, targeting [1, 0] from the start, or (hybrid) escaping until s ≥ the switch and then targeting [1, 0]; full states (positions and velocities) pass between phases; no stochastic resetting. With a z cap, trials with |z| above the cap lose 100 progress units per nm² of excess, so selection keeps walkers inside the tube (the unbiased τ₂ segment can overshoot slightly; each walker's max |z| is listed). Each arrival is then smoothed with a principal curve and a mean or median neural consensus is fitted, optionally only to the most populated channel (smoothed curves are clustered by mean separation, cut at the channel gap) so that two routes are never averaged into a path over the ridge between them; walkers of other channels are drawn dashed. In the Müller–Brown protocol the first CV ensemble uses τ₁=5, τ₂=10, 5 trials and near-greedy σ=10⁻⁶; all other ensembles use the sidebar settings.
       <b>Final check</b> drives a last ensemble with the final path's CV; it feeds no consensus. <b>ZTS</b> relaxes the final consensus on the potential (zero-temperature string).
-      Capped walkers are shown but never enter a consensus. Energies are potential energies, not free energies. Playback is normalised trajectory progress, not physical time. The browser shows downsampled curves; full arrays are in the run files.</p>
+      Capped walkers are shown but never enter a consensus. Energies are potential energies, not free energies. Playback is normalised trajectory progress, not physical time. The plots show downsampled curves; Download data has the full arrays.</p>
     </details>
   </footer>
 </main>

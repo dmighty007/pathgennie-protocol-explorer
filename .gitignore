@@ -1,5 +1,4 @@
 __pycache__/
-runs/
 verification/
-.pytest_cache/
 *.tmp
+run-*.json

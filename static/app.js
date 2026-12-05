@@ -1,4 +1,5 @@
-'use strict';
+// The page: forms, plots and run control. All computation happens in the browser (backend.js, worker.js, lib/).
+import * as backend from './backend.js';
 const $ = id => document.getElementById(id);
 
 // Monochrome: layers differ by grey level, width and dash pattern, as in a printed figure.
@@ -11,7 +12,8 @@ const LAYERS = [
   ['consensus', 'Consensus path', C.consensus, 'solid', 3.4], ['zts', 'ZTS (relaxed)', C.zts, 'dashdot', 2], ['reference', 'Reference MEP', C.reference, 'dot', 2.4]];
 const SVG_DASH = {solid: '', dash: '6 3', dot: '1.6 2.4', dashdot: '6 2.4 1.6 2.4', longdash: '10 3', longdashdot: '10 2.4 1.6 2.4'};
 const swatch = (color, dash, width) => `<svg viewBox="0 0 28 8" aria-hidden="true"><line x1="0" y1="4" x2="28" y2="4" stroke="${color}" stroke-width="${Math.min(width, 3.4)}" stroke-dasharray="${SVG_DASH[dash] || ''}"/></svg>`;
-const SELECTS = [['protocol', 'protocol'], ['cv_mode', 'cv-mode'], ['integrator', 'integrator'], ['consensus_mode', 'consensus-mode'], ['channel', 'channel']];
+const SELECTS = [['protocol', 'protocol'], ['cv_mode', 'cv-mode'], ['integrator', 'integrator'], ['consensus_mode', 'consensus-mode'], ['channel', 'channel'],
+  ['consensus_fit', 'consensus-fit'], ['network_init', 'network-init']];
 const MONO = '"JetBrains Mono", "IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace';
 const FONT = {family: MONO, size: 11, color: '#000'};
 const GRID = '#e4e4e4';
@@ -35,12 +37,6 @@ const fmt = (v, d = 2) => v == null || !isFinite(v) ? '—' : Number(v).toFixed(
 const xs = p => p.map(q => q[0]), ys = p => p.map(q => q[1]);
 function showError(e) { $('error').hidden = false; $('error').textContent = String(e?.message || e); }
 function clearError() { $('error').hidden = true; }
-async function api(url, body) {
-  const r = await fetch(url, body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  const value = await r.json();
-  if (!r.ok) throw Error(value?.error || `Request failed (${r.status})`);
-  return value;
-}
 const stage = () => state.data?.stages[state.stage];
 // Reference MEPs: one per channel where the potential defines them (three-hole), else the recorded run's one.
 const REF_DASH = ['dot', 'longdashdot'];
@@ -92,7 +88,7 @@ function setForm(c) {
   for (const el of document.querySelectorAll('.tilt')) el.style.display = c.potential === 'muller_brown' ? 'none' : '';
   $('formula').textContent = state.catalog.potentials[c.potential].formula;
   $('preset-note').textContent = c.preset === 'quick' ? 'Small ensembles and network: minutes on one core.'
-    : 'Production size: 15 walkers, 750 nodes, 10 iterations, 512 hidden units.';
+    : 'Production size: 15 walkers, 750 nodes, 10 iterations, 64 hidden units.';
   updateEstimate(); updateCvNote();
 }
 function updateCvNote() {
@@ -118,7 +114,7 @@ function setHeader() {
   const dyn = (c.integrator || 'langevin') === 'brownian' ? 'Brownian' : 'Langevin';
   const disc = c.discovery_temperature_K && c.discovery_temperature_K !== c.temperature_K ? ` (discovery ${c.discovery_temperature_K} K)` : '';
   $('run-subtitle').textContent = `${potentialName(c.potential)} · ${dyn} ${c.temperature_K} K${disc} · Δt ${+(c.timestep_ps * 1000).toFixed(2)} fs · `
-    + `${c.walkers} walkers · ${c.nodes} nodes · ${mode}${c.z_cap_nm2 > 0 ? `, z cap ${c.z_cap_nm2} nm²` : ''} · ${c.consensus_mode || 'mean'} consensus · seed ${c.seed}`;
+    + `${c.walkers} walkers · ${c.nodes} nodes · ${mode}${c.z_cap_nm2 > 0 ? `, z cap ${c.z_cap_nm2} nm²` : ''} · ${c.consensus_mode || 'mean'} consensus${c.consensus_fit === 'spline' ? ' (direct fit)' : c.network_init === 'warm' ? ' (warm-started network)' : ''} · seed ${c.seed}`;
   const tag = $('source-tag');
   tag.textContent = state.job ? 'Live run' : d.preview ? 'Not sampled yet' : state.source === 'demo' ? 'Recorded reference run' : 'Saved run';
   tag.classList.toggle('live', !!state.job);
@@ -500,14 +496,24 @@ function play() {
   };
   state.anim = requestAnimationFrame(step);
 }
-function setDownload(href, label, filename) {
-  const a = $('download-run'); a.href = href; a.textContent = label; a.classList.remove('disabled');
-  if (filename) a.download = filename; else a.removeAttribute('download');
+// `target`: a URL, or the id of a saved run, exported as one JSON file when clicked.
+function setDownload(target, label, filename, run = null) {
+  const a = $('download-run'); a.textContent = label; a.classList.remove('disabled');
+  a.href = target || '#'; a.download = filename;
+  a.onclick = run === null ? null : async e => {
+    e.preventDefault();
+    try {
+      const url = URL.createObjectURL(await backend.exportRun(run)), link = document.createElement('a');
+      link.href = url; link.download = filename; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) { showError(err); }
+  };
 }
+const runFile = id => `pathgennie-run-${id}.json`;
 function setBusy(busy) {
   document.body.classList.toggle('busy', busy);
   $('run').disabled = busy; $('stop').disabled = !busy;
-  for (const el of document.querySelectorAll('#config-form input, #potential, #quick, #reference, #saved, #cv-mode, #channel, #protocol, #integrator, #consensus-mode, #probe, #guess button')) el.disabled = busy;
+  for (const el of document.querySelectorAll('#config-form input, #potential, #quick, #reference, #saved, #cv-mode, #channel, #protocol, #integrator, #consensus-mode, #consensus-fit, #network-init, #probe, #guess button')) el.disabled = busy;
   if (busy) setProbe(false);
   if (!busy) updateCvNote();
 }
@@ -570,7 +576,7 @@ function bindProbe() {
     e.stopPropagation();
     const d = state.draft; state.draft = null;
     if (d.length >= 4) {
-      // Light smoothing of the hand stroke, then at most 120 points (the server resamples to the path nodes).
+      // Light smoothing of the hand stroke, then at most 120 points (the run resamples it to the path nodes).
       const sm = smoothTrail(d);
       state.guess = sm.filter((_, i) => i % Math.ceil(sm.length / 120) === 0 || i === sm.length - 1).map(q => q.map(v => +v.toFixed(4)));
     }
@@ -582,29 +588,31 @@ function bindProbe() {
 
 async function loadDemo() {
   clearError(); stopPlayback();
-  const d = await api('/api/demo');
+  const d = await backend.demo();
   state.source = 'demo'; $('saved').value = 'demo';
-  setForm(d.config); bindData(d); setDownload('/api/demo', 'Download data', 'pathgennie-reference-run.json');
+  // The recorded run used 512 hidden units; a new run from this form uses the preset's (too slow otherwise).
+  setForm({...d.config, hidden_dim: state.catalog.defaults[d.config.potential][d.config.preset || 'quick'].hidden_dim});
+  bindData(d); setDownload('demo.json', 'Download data', 'pathgennie-reference-run.json');
 }
 async function loadRun(id) {
   clearError(); stopPlayback();
-  const status = await api(`/api/jobs/${id}`); const d = await api(`/api/jobs/${id}/data`);
+  const status = await backend.job(id); const d = await backend.jobData(id);
   if (!d) throw Error(`Run ${id.slice(0, 6)} has no completed stage to show (${status.status}${status.error ? ': ' + status.error : ''}).`);
   state.source = id; $('saved').value = id;
   d.name = d.name || `${potentialName(d.config.potential)} run`;
-  setForm(d.config); bindData(d); setDownload(`/api/jobs/${id}/export`, 'Download data');
+  setForm(d.config); bindData(d); setDownload(null, 'Download data', runFile(id), id);
   if (status.status !== 'complete') showError(`This run is ${status.status}${status.error ? ': ' + status.error : ''}. Completed stages are shown.`);
 }
 async function preview() {
   if (state.job) return;
   clearError(); stopPlayback();
-  const c = collect(); const sf = await api('/api/surface', c);
+  const c = collect(); const sf = await backend.surface(c);
   state.source = 'preview';
   bindData({config: c, surface: sf, stages: [], zts: null, preview: true});
   $('download-run').classList.add('disabled');
 }
 async function refreshRuns() {
-  const runs = await api('/api/runs'), sel = $('saved');
+  const runs = await backend.runs(), sel = $('saved');
   sel.replaceChildren();
   if (state.catalog.demo) { const g = document.createElement('optgroup'); g.label = 'Recorded'; g.append(new Option('Reference run · Müller–Brown · 10 iterations', 'demo')); sel.append(g); }
   if (runs.length) {
@@ -630,7 +638,7 @@ async function pollLive() {
   if (!state.job || state.livePolling) return;
   state.livePolling = true;
   try {
-    const L = await api(`/api/jobs/${state.job}/live`);
+    const L = await backend.jobLive(state.job);
     const changed = (L?.seq ?? -1) !== (state.live?.seq ?? -1) || L?.label !== state.live?.label;
     const appeared = !!L !== !!state.live;
     state.live = L;
@@ -648,15 +656,15 @@ function startPolling() {
 function stopPolling() {
   clearInterval(state.timer); clearInterval(state.liveTimer); state.timer = state.liveTimer = null; state.live = null;
 }
-const PHASE = {starting: 'Starting', setup: 'Building the OpenMM system', discovery: 'Discovery: walkers seek the end point',
+const PHASE = {starting: 'Starting', setup: 'Setting up the dynamics', discovery: 'Discovery: walkers seek the end point',
   smoothing: 'Smoothing discovery trajectories', sampling: 'Sampling walkers along the path CV', consensus: 'Fitting the neural consensus',
   relaxation: 'Relaxing the final path (ZTS)', complete: 'Complete', cancelled: 'Cancelled', interrupted: 'Interrupted'};
 async function poll() {
   if (!state.job || state.polling) return;
   state.polling = true;
   try {
-    const id = state.job, st = await api(`/api/jobs/${id}`), c = st.config;
-    const d = await api(`/api/jobs/${id}/data`);
+    const id = state.job, st = await backend.job(id), c = st.config;
+    const d = await backend.jobData(id);
     if (d && (d.stages.length !== state.lastStages || st.status !== 'running')) {
       const follow = !state.data || state.data.preview || state.stage >= state.data.stages.length - 1 || state.data.stages[state.stage]?.check;
       state.lastStages = d.stages.length; bindData(d, {keepStage: !follow});
@@ -670,7 +678,7 @@ async function poll() {
     if (st.status !== 'running') {
       stopPolling(); state.job = null; setBusy(false); renderStage();
       state.source = id; await refreshRuns();
-      if (d) { setHeader(); setDownload(`/api/jobs/${id}/export`, 'Download data'); }
+      if (d) { setHeader(); setDownload(null, 'Download data', runFile(id), id); }
       if (st.error) showError(st.error);
     }
   } catch (e) { showError(e); } finally { state.polling = false; }
@@ -682,7 +690,7 @@ async function startRun(event) {
   try {
     if ($('new-seed').checked) document.querySelector('[name=seed]').value = Math.floor(Math.random() * 2 ** 30);
     const c = collect(); await preview();
-    const result = await api('/api/jobs', c);
+    const result = await backend.startJob(c);
     state.config = c; state.job = result.id; state.lastStages = -1; state.source = result.id;
     setBusy(true); setHeader(); $('live').hidden = false; $('progress-bar').style.width = '0';
     await poll(); if (state.job) startPolling();
@@ -695,9 +703,9 @@ function togglePresent() {
 }
 
 async function init() {
-  state.catalog = await api('/api/catalog');
+  state.catalog = await backend.catalog();
   setForm(state.catalog.defaults.muller_brown.quick);
-  const runs = await refreshRuns();
+  await refreshRuns();
   if (state.catalog.demo) await loadDemo(); else await preview();
 
   $('config-form').addEventListener('submit', startRun);
@@ -719,7 +727,7 @@ async function init() {
   $('time').oninput = () => { stopPlayback(); if (liveView()) { state.followLive = false; renderStage(); } state.t = Number($('time').value) / 1000; syncTime(); renderSurface(); };
   $('play').onclick = play;
   $('blend').oninput = renderSmoothing;
-  $('stop').onclick = async () => { try { await api(`/api/jobs/${state.job}/cancel`, {}); await poll(); } catch (e) { showError(e); } };
+  $('stop').onclick = async () => { try { await backend.cancel(state.job); await poll(); } catch (e) { showError(e); } };
   $('present').onclick = togglePresent;
   $('download-config').onclick = () => {
     const blob = new Blob([JSON.stringify(collect(), null, 2)], {type: 'application/json'}), url = URL.createObjectURL(blob);
@@ -739,10 +747,8 @@ async function init() {
   });
   let resizeTimer;
   window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { renderSurface(); renderSmoothing(); }, 120); });
-
-  // A run still going when the page loads (e.g. after a reload) is picked up again.
-  const active = runs.find(r => r.status === 'running');
-  if (active) { state.job = active.id; state.source = active.id; setBusy(true); $('live').hidden = false; await poll(); if (state.job) startPolling(); }
 }
-window.addEventListener('beforeunload', () => { stopPolling(); stopPlayback(); });
+// A run lives in this page's worker: leaving the page stops it (its completed stages stay saved).
+window.addEventListener('beforeunload', e => { if (state.job) e.preventDefault(); });
+window.addEventListener('pagehide', () => { stopPolling(); stopPlayback(); backend.shutdown(); });
 window.addEventListener('DOMContentLoaded', () => init().catch(showError));
