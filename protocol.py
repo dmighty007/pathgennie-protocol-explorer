@@ -1,13 +1,20 @@
 """Self-contained numerical core of the protocol explorer.
 
-Depends only on the installed libraries (OpenMM, PyTorch, NumPy) and on the
-``pathgennie`` / ``pathrefinement`` packages of this repository; nothing here is
-imported from the example notebooks or their helper scripts.
+Needs NumPy and the NumPy-only core of PathGennie (``pathgennie.core`` driver and
+progress metrics, ``pathrefinement`` path CV and principal curve). Two backends:
+
+* ``numpy`` (default): :mod:`lite` – a NumPy particle engine with OpenMM's Langevin-middle
+  and Brownian updates, a NumPy port of the neural consensus and NumPy clustering.
+* ``openmm``: OpenMM dynamics and the PyTorch consensus (``EnsemblePathRefinerFast``);
+  imported only when chosen.
+
+Nothing here is imported from the example notebooks or their helper scripts.
 
 Units: coordinates nm, energy kJ/mol, temperature K, time ps, friction ps^-1,
-mass Da. The OpenMM engine reports coordinates in Angstrom; ``xy`` converts.
+mass Da. Engines report coordinates in Angstrom; ``xy`` converts.
 """
 from pathlib import Path
+import importlib.util
 import json
 import os
 import sys
@@ -21,25 +28,43 @@ SOURCE = Path(os.environ.get('PATHGENNIE_SOURCE') or Path(__file__).resolve().pa
 if (SOURCE / 'pathgennie').is_dir() and str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 
-import openmm as mm
-from openmm import app, unit
-from pathrefinement.potentials import MullerBrownPotential
 from pathrefinement.pathcv import PathCV
 from pathrefinement.principal_curve import PrincipalCurve
-from pathrefinement.ensemblerefiner import EnsemblePathRefinerFast
-from pathgennie.backends.openmm.engine import OpenMMEngine
 from pathgennie.core.driver import PathGennieDriver
 from pathgennie.core.progress import TargetMetric, EscapeMetric
 
+from lite import NumpyConsensus, NumpyEngine, average_linkage
 
-def make_engine(settings, potential=None):
-    """One particle on a 2D potential plus a stiff z confinement (kz*z^2)."""
-    potential = potential if potential is not None else MullerBrownPotential(settings['energy_scale'])
+BACKENDS = {'numpy': 'NumPy (no OpenMM / PyTorch)', 'openmm': 'OpenMM + PyTorch'}
+
+
+def available_backends():
+    """Backends whose libraries are importable here."""
+    heavy = all(importlib.util.find_spec(m) for m in ('openmm', 'torch'))
+    return ['numpy'] + (['openmm'] if heavy else [])
+
+
+def make_engine(settings, potential):
+    """One particle on a 2D potential. ``settings['backend']``: 'numpy' (default) or 'openmm'."""
+    if settings.get('backend', 'numpy') == 'numpy':
+        return NumpyEngine(potential, temperature_K=settings['temperature_K'],
+                           friction_per_ps=settings['friction_per_ps'], timestep_ps=settings['timestep_ps'],
+                           mass_Da=settings['mass_Da'], integrator=settings.get('integrator', 'langevin'),
+                           seed=settings['seed']), potential
+    return _openmm_engine(settings, potential), potential
+
+
+def _openmm_engine(settings, potential):
+    """OpenMM: the potential plus a stiff z confinement (kz*z^2)."""
+    import openmm as mm
+    from openmm import app, unit
+    from pathgennie.backends.openmm.engine import OpenMMEngine
+
     system = mm.System()
     system.addParticle(settings['mass_Da'] * unit.dalton)
     system.addForce(potential.create_force())
     restraint = mm.CustomExternalForce('kz*z^2')
-    kz = settings['z_restraint_kJ_mol_nm2']
+    kz = settings.get('z_restraint_kJ_mol_nm2', 50000.)
     if settings.get('integrator') == 'brownian':
         # Explicit overdamped steps are stable only for 2 kz dt/(m g) < 2; this kz removes z exactly each step.
         kz = min(kz, .5 * settings['mass_Da'] * settings['friction_per_ps'] / settings['timestep_ps'])
@@ -55,10 +80,19 @@ def make_engine(settings, potential=None):
     integrator = kind(settings['temperature_K'] * unit.kelvin, settings['friction_per_ps'] / unit.picosecond,
                       settings['timestep_ps'] * unit.picosecond)
     integrator.setRandomNumberSeed(settings['seed'])
-    platform = mm.Platform.getPlatformByName(settings['platform'])
+    platform = mm.Platform.getPlatformByName(settings.get('platform', 'Reference'))
     props = {'Threads': '1'} if platform.getName() == 'CPU' else {}
     simulation = app.Simulation(top, system, integrator, platform, props)
-    return OpenMMEngine(simulation, settings['temperature_K'], reproducible=False), potential
+
+    class Engine(OpenMMEngine):
+        """Takes plain nm arrays in create_state, like NumpyEngine."""
+        def create_state(self, positions_nm, box_vectors=None):
+            return super().create_state(np.asarray(positions_nm, float).reshape(-1, 3) * unit.nanometer, box_vectors)
+
+        def set_temperature(self, temperature_K):
+            self.sim.integrator.setTemperature(temperature_K * unit.kelvin)
+            self.temperature = temperature_K * unit.kelvin
+    return Engine(simulation, settings['temperature_K'], reproducible=False)
 
 
 def xy(coords):
@@ -107,9 +141,8 @@ class STarget:
 
 
 def set_temperature(engine, temperature_K):
-    """Thermostat and velocity-randomisation temperature of an OpenMM engine."""
-    engine.sim.integrator.setTemperature(temperature_K * unit.kelvin)
-    engine.temperature = temperature_K * unit.kelvin
+    """Thermostat and velocity-randomisation temperature of either engine."""
+    engine.set_temperature(temperature_K)
 
 
 def trajectory_path(trajectory, start, end, nodes):
@@ -146,7 +179,7 @@ def sample_ensemble(engine, start, end, settings, folder, seed, *, cv=None, cv_s
     for walker in range(settings['walkers']):
         walker_seed = seed + walker
         cached = set(engine._cache)
-        initial = engine.create_state(np.array([[*start, 0.]]) * unit.nanometer)
+        initial = engine.create_state(np.array([[*start, 0.]]))
         coords = engine.get_coords(initial)
         frames = [coords.copy()]
         live = [xy(coords)]
@@ -246,11 +279,9 @@ def channels(curves, gap_nm, potential=None):
     """
     if len(curves) < 2:
         return np.zeros(len(curves), int)
-    from scipy.cluster.hierarchy import fcluster, linkage
-    from scipy.spatial.distance import squareform
     r = np.array([_resample(np.asarray(c), 64) for c in curves])
     d = np.linalg.norm(r[:, None] - r[None, :], axis=-1).mean(-1)
-    raw = fcluster(linkage(squareform(d, checks=False), 'average'), gap_nm, 'distance')
+    raw = average_linkage(d, gap_nm)
 
     def rank(k):
         members = [c for c, l in zip(curves, raw) if l == k]
@@ -268,20 +299,26 @@ def representative(trajectories, start, end, settings, seed, potential=None):
     Returns (consensus path, list of smoothed curves, channel label per curve);
     endpoints are pinned.
     """
-    import torch
-    torch.manual_seed(seed)
     pc = principal_curve(settings)
-    smooth = [pc.fit(t)[:, None, :] for t in trajectories]
-    labels = (channels([c[:, 0, :] for c in smooth], settings['channel_gap_nm'], potential)
+    smooth = [pc.fit(t) for t in trajectories]
+    labels = (channels(smooth, settings['channel_gap_nm'], potential)
               if settings.get('channel') == 'largest' else np.zeros(len(smooth), int))
-    model = EnsemblePathRefinerFast(hidden_dim=settings['hidden_dim'], device=settings['device'])
-    model.fit([c for c, l in zip(smooth, labels) if l == 0], epochs=settings['epochs'],
-              start=np.asarray(start)[None, :], end=np.asarray(end)[None, :],
-              lr=settings['lr'], patience=settings['patience'], smoothness_weight=settings['smoothness_weight'],
-              consensus_mode=settings['consensus_mode'], verbosity=False)
-    path = model.transform(n_points=settings['nodes'])[:, 0, :].copy()
+    fitted = [c for c, l in zip(smooth, labels) if l == 0]
+    fit = dict(epochs=settings['epochs'], lr=settings['lr'], patience=settings['patience'],
+               smoothness_weight=settings['smoothness_weight'], consensus_mode=settings['consensus_mode'])
+    if settings.get('backend', 'numpy') == 'numpy':
+        model = NumpyConsensus(hidden_dim=settings['hidden_dim'], seed=seed).fit(fitted, start, end, **fit)
+        path = model.transform(n_points=settings['nodes'])
+    else:
+        import torch
+        from pathrefinement.ensemblerefiner import EnsemblePathRefinerFast
+        torch.manual_seed(seed)
+        model = EnsemblePathRefinerFast(hidden_dim=settings['hidden_dim'], device=settings.get('device', 'cpu'))
+        model.fit([c[:, None, :] for c in fitted], start=np.asarray(start)[None, :], end=np.asarray(end)[None, :],
+                  verbosity=False, **fit)
+        path = model.transform(n_points=settings['nodes'])[:, 0, :].copy()
     path[0], path[-1] = start, end
-    return path, [s[:, 0, :] for s in smooth], labels
+    return path, smooth, labels
 
 
 def _resample(points, n_images):

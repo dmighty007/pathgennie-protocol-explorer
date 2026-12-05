@@ -1,12 +1,12 @@
 # Protocol explorer implementation plan
 
-1. Keep numerical work in the existing OpenMM/PyTorch environment. Serve a local
+1. Run on NumPy alone (NumPy engine and consensus port); keep OpenMM/PyTorch as an optional backend. Serve a local
    browser interface without adding a Python web framework or a build tool.
 2. Keep the numerical core self-contained in `protocol.py` (sampler, principal
    curve, neural consensus, ZTS) so the app runs without any notebook or example
    helper script; depend only on the pathgennie/pathrefinement packages.
 3. Offer Müller–Brown, Wolfe–Quapp and three-hole potentials (both three-hole channel MEPs as references) with matching
-   NumPy energies and OpenMM forces, explicit physical units, configurable
+   NumPy energies, analytic gradients and OpenMM forces, explicit physical units, configurable
    endpoints and separate quick/reference presets.
 4. Record real trajectories and smoothed curves per stage, and stream the ensemble being sampled (live.json) onto the surface, raw or smoothed. Let the user draw the initial path on the surface (it replaces discovery). Support iteration
    selection, trajectory replay, raw/smoothed interpolation, 2D/3D surfaces,

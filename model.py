@@ -7,7 +7,7 @@ from pathlib import Path
 import json, math, time
 import numpy as np
 
-from protocol import (mm, MullerBrownPotential, make_engine, make_cv, principal_curve, representative,
+from protocol import (BACKENDS, available_backends, make_engine, make_cv, principal_curve, representative,
                       sample_ensemble, set_temperature, trajectory_path, zero_temperature_string, _resample)
 
 LIVE_INTERVAL_S = .25   # least time between live-feed writes during sampling
@@ -68,7 +68,8 @@ def defaults(potential='muller_brown', preset='quick'):
                 cv_mode='target', z_cap_nm2=.05, channel='largest', channel_gap_nm=.3,
                 protocol='whole_path', integrator='langevin', discovery_temperature_K=300., consensus_mode='mean',
                 zts_images=250, zts_dt=.0001, zts_iterations=3000, zts_tolerance=1e-7,
-                initial_path=None)   # [[x, y], ...] drawn on the surface: replaces discovery when given
+                initial_path=None,   # [[x, y], ...] drawn on the surface: replaces discovery when given
+                backend='numpy')
     if p.get('protocol') == 'surface':
         base.update(SURFACE_PROTOCOL)
         if q:
@@ -105,6 +106,10 @@ def validate(values):
             raise ValueError(f'{key} must be one of: ' + ', '.join(allowed))
     if config['channel'] not in CHANNELS:
         raise ValueError('channel must be one of: ' + ', '.join(CHANNELS))
+    if config['backend'] not in BACKENDS:
+        raise ValueError('backend must be one of: ' + ', '.join(BACKENDS))
+    if config['backend'] not in available_backends():
+        raise ValueError(f"backend '{config['backend']}' needs OpenMM and PyTorch, which are not installed here")
     if config['cv_mode'] not in CV_MODES:
         raise ValueError('cv_mode must be one of: ' + ', '.join(CV_MODES))
     for key, (lo, hi) in {**RANGES, **INTEGERS}.items():
@@ -145,25 +150,53 @@ def validate(values):
 
 THREE_HOLE = ('3*exp(-x^2-(y-1/3)^2)-3*exp(-x^2-(y-5/3)^2)-5*exp(-(x-1)^2-y^2)-5*exp(-(x+1)^2-y^2)'
               '+0.2*x^4+0.2*(y-1/3)^4')
+MB = dict(A=[-200, -100, -170, 15], a=[-1, -1, -6.5, .7], b=[0, 0, 11, .6], c=[-10, -10, -6.5, .7],
+          x0=[1, 0, -.5, -1], y0=[0, .5, 1.5, 1])
+MB_EXPRESSION = '+'.join(f'({A})*exp(({a})*(x-({x0}))^2+({b})*(x-({x0}))*(y-({y0}))+({c})*(y-({y0}))^2)'
+                         for A, a, b, c, x0, y0 in zip(*MB.values()))
 
 
 class AnalyticPotential:
-    """Wolfe–Quapp or three-hole, with a linear tilt; NumPy energy and OpenMM force share one expression."""
-    def __init__(self, kind, scale, tx, ty):
-        self.kind, self.scale, self.tx, self.ty = kind, scale, tx, ty
+    """Müller–Brown, Wolfe–Quapp or three-hole, times ``scale``, with a linear tilt (ignored by
+    Müller–Brown). NumPy energy and analytic gradient (kJ/mol, nm); ``create_force`` gives the
+    same expression as an OpenMM force for the OpenMM backend."""
+    def __init__(self, kind, scale, tx=0., ty=0.):
+        self.kind, self.scale = kind, scale
+        self.tx, self.ty = (0., 0.) if kind == 'muller_brown' else (tx, ty)
+
+    def _terms(self, x, y):
+        """(value, d/dx, d/dy) of the unscaled, untilted potential."""
+        if self.kind == 'muller_brown':
+            v = gx = gy = 0.
+            for A, a, b, c, x0, y0 in zip(*MB.values()):
+                dx, dy = x - x0, y - y0
+                e = A * np.exp(a * dx * dx + b * dx * dy + c * dy * dy)
+                v, gx, gy = v + e, gx + e * (2 * a * dx + b * dy), gy + e * (b * dx + 2 * c * dy)
+            return v, gx, gy
+        if self.kind == 'wolfe_quapp':
+            return (x**4 + y**4 - 2*x*x - 4*y*y + x*y, 4*x**3 - 4*x + y, 4*y**3 - 8*y + x)
+        t1 = 3 * np.exp(-x**2 - (y - 1/3)**2)
+        t2 = -3 * np.exp(-x**2 - (y - 5/3)**2)
+        t3 = -5 * np.exp(-(x - 1)**2 - y**2)
+        t4 = -5 * np.exp(-(x + 1)**2 - y**2)
+        v = t1 + t2 + t3 + t4 + .2*x**4 + .2*(y - 1/3)**4
+        gx = -2*x*(t1 + t2) - 2*(x - 1)*t3 - 2*(x + 1)*t4 + .8*x**3
+        gy = -2*(y - 1/3)*t1 - 2*(y - 5/3)*t2 - 2*y*(t3 + t4) + .8*(y - 1/3)**3
+        return v, gx, gy
 
     def energy(self, xy):
         p = np.asarray(xy, float)
         x, y = p[..., 0], p[..., 1]
-        if self.kind == 'wolfe_quapp':
-            v = x**4 + y**4 - 2*x*x - 4*y*y + x*y
-        else:
-            v = (3*np.exp(-x**2 - (y - 1/3)**2) - 3*np.exp(-x**2 - (y - 5/3)**2) - 5*np.exp(-(x - 1)**2 - y**2)
-                 - 5*np.exp(-(x + 1)**2 - y**2) + .2*x**4 + .2*(y - 1/3)**4)
-        return self.scale * (v + self.tx*x + self.ty*y)
+        return self.scale * (self._terms(x, y)[0] + self.tx*x + self.ty*y)
+
+    def gradient(self, xy):
+        p = np.asarray(xy, float)
+        _, gx, gy = self._terms(p[..., 0], p[..., 1])
+        return self.scale * np.stack([gx + self.tx, gy + self.ty], axis=-1)
 
     def create_force(self):
-        base = 'x^4+y^4-2*x^2-4*y^2+x*y' if self.kind == 'wolfe_quapp' else THREE_HOLE
+        import openmm as mm
+        base = {'muller_brown': MB_EXPRESSION, 'wolfe_quapp': 'x^4+y^4-2*x^2-4*y^2+x*y'}.get(self.kind, THREE_HOLE)
         f = mm.CustomExternalForce(f'scale*({base}+tx*x+ty*y)')
         for key, value in [('scale', self.scale), ('tx', self.tx), ('ty', self.ty)]:
             f.addGlobalParameter(key, value)
@@ -172,8 +205,6 @@ class AnalyticPotential:
 
 
 def potential_for(config):
-    if config['potential'] == 'muller_brown':
-        return MullerBrownPotential(config['energy_scale'])
     return AnalyticPotential(config['potential'], config['energy_scale'], config['tilt_x'], config['tilt_y'])
 
 
@@ -336,13 +367,13 @@ def run_protocol(config, directory):
     md = dict(energy_scale=config['energy_scale'], temperature_K=config['temperature_K'],
               friction_per_ps=config['friction_per_ps'], timestep_ps=config['timestep_ps'], mass_Da=config['mass_Da'],
               z_restraint_kJ_mol_nm2=50000., platform='Reference', seed=config['seed'],
-              integrator=config['integrator'])
+              integrator=config['integrator'], backend=config['backend'])
     engine, potential = make_engine(md, potential_for(config))
     start, end = np.array(config['start']), np.array(config['end'])
     consensus = {k: config[k] for k in ['principal_images', 'principal_lam', 'principal_iterations', 'principal_tol',
                                         'hidden_dim', 'epochs', 'lr', 'patience', 'smoothness_weight', 'nodes',
                                         'channel', 'channel_gap_nm']}
-    consensus.update(consensus_mode=config['consensus_mode'], device='cpu')
+    consensus.update(consensus_mode=config['consensus_mode'], device='cpu', backend=config['backend'])
     surface_protocol = config['protocol'] == 'surface'
     cvs = {k: config[k] for k in ['lambda_scale', 'hybrid_switch_s', 's_tolerance', 'z_tolerance_nm2', 'cv_mode',
                                   'z_cap_nm2']}
@@ -423,7 +454,8 @@ def import_recorded_run(source, destination, name='Reference run · Müller–Br
     settings = yaml.safe_load((source / 'settings.yaml').read_text())
     config = defaults('muller_brown', 'reference')
     config.update({k: v for k, v in settings['md'].items() if k in config})
-    config.update(start=settings['start'], end=settings['end'], cv_mode='hybrid', z_cap_nm2=0., channel='all')
+    config.update(start=settings['start'], end=settings['end'], cv_mode='hybrid', z_cap_nm2=0., channel='all',
+                  backend='openmm')
     config.update({k: v for k, v in settings['consensus'].items() if k in config})
     potential = potential_for(config)
     initial = np.load(source / 'initial.npy')

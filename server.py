@@ -138,6 +138,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/catalog':
             m = _model()
             return self.send(dict(potentials=m.POTENTIALS, presets=m.PRESETS, demo=DEMO.exists(),
+                                  backends=m.BACKENDS, available=m.available_backends(),
                                   defaults={p: {k: m.defaults(p, k) for k in m.PRESETS} for p in m.POTENTIALS}))
         if path == '/api/demo':
             return self.send_file(DEMO, 'application/json; charset=utf-8')

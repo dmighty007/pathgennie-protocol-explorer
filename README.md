@@ -1,10 +1,10 @@
 # PathGennie protocol explorer
 
 A standalone local app for the PathGennie path-refinement protocol on 2D model
-potentials: real OpenMM sampling, principal-curve smoothing, a PyTorch mean
-consensus and a final zero-temperature string (ZTS). It needs no notebook and
-imports nothing from the example scripts in `..`; only the `pathgennie` and
-`pathrefinement` packages of this checkout.
+potentials: PathGennie sampling, principal-curve smoothing, a neural consensus and a
+final zero-temperature string (ZTS). It runs on **NumPy alone** plus the NumPy core of
+PathGennie; OpenMM and PyTorch are an optional second backend. It needs no notebook and
+imports nothing from the example scripts in `..`.
 
 ```bash
 ./run.sh            # http://127.0.0.1:8765 (the next free port if that one is taken)
@@ -15,29 +15,73 @@ imports nothing from the example scripts in `..`; only the `pathgennie` and
 
 ## Install
 
-The app needs Python ≥ 3.11 with OpenMM, PyTorch, SciPy and the `pathgennie` and
-`pathrefinement` packages of [PathGennie](https://github.com/TeamSuman/PathGennie)
-(both ship in its wheel):
+Only NumPy and the NumPy core of [PathGennie](https://github.com/TeamSuman/PathGennie)
+(`pathgennie.core`, `pathrefinement`) are needed. `--no-deps` skips PathGennie's own
+dependencies (MDAnalysis, h5py, pydantic), which the app never imports:
 
 ```bash
-conda create -n pathgennie -c conda-forge python=3.11 openmm pytorch scipy pyyaml
-conda activate pathgennie
-pip install "git+https://github.com/TeamSuman/PathGennie"
+python -m pip install numpy
+python -m pip install --no-deps "git+https://github.com/TeamSuman/PathGennie"
 git clone https://github.com/dmighty007/pathgennie-protocol-explorer
 cd pathgennie-protocol-explorer && ./run.sh --open
 ```
 
+That is about 115 MB with pytest, against several GB for OpenMM + PyTorch. Plotly 3.0.1 is
+bundled (MIT licence), so the app works offline.
+
+**Backends** (sidebar → Dynamics → Backend, or `backend` in a config):
+
+| | `numpy` (default) | `openmm` (optional) |
+|---|---|---|
+| dynamics | NumPy particle engine, `lite.NumpyEngine` | OpenMM, Reference platform |
+| consensus | NumPy port of the network, `lite.NumpyConsensus` | PyTorch `EnsemblePathRefinerFast` |
+| channel clustering | NumPy average linkage | the same |
+| needs | NumPy | `openmm`, `torch` as well |
+
+The two backends run the same algorithms, and the tests check this:
+
+- **Integrator.** The Langevin update is OpenMM's `LangevinMiddleIntegrator` (kick, half
+  drift, exact Ornstein–Uhlenbeck velocity step, half drift); Brownian is its
+  `BrownianIntegrator`. From the same state with negligible noise, NumPy and OpenMM
+  positions agree to 2.5·10⁻⁷ nm after 200 Müller–Brown steps (Brownian: 10⁻⁷ nm). In a
+  harmonic well at 300 K, ⟨x²⟩/(kT/k) = 1.000 ± 0.006 over ten runs.
+- **Consensus.** Same network (1→H→H→2, SiLU, pinned endpoints), data, weights, smoothness
+  term, Adam settings and early stopping. From identical weights the NumPy and PyTorch fits
+  agree to 5·10⁻⁹ nm after 700 epochs (float64). The app uses float32, as PyTorch does. On
+  one thread a Full-size fit (512 units) takes 12.8 s (PyTorch 13.5 s).
+- **Clustering.** The same partitions as SciPy's `fcluster(linkage(·, 'average'), cut, 'distance')`.
+
+Whole runs, same seed, both backends (`tests/compare_backends.py`, results in
+`tests/backend_comparison.jsonl`; barriers in kJ/mol; arrivals summed over the refinement iterations):
+
+| case | NumPy: arrivals · final ZTS · time | OpenMM: arrivals · final ZTS · time |
+|---|---|---|
+| Müller–Brown, Quick | all · 67.50 · 6 s | all · 67.50 · 7 s |
+| Müller–Brown, Reference | all · 67.50 · 142 s | all · 67.50 · 142 s |
+| three-hole, Reference | all · 26.10 (lower) · 80 s | all · 26.10 (lower) · 55 s |
+| three-hole, Reference, drawn upper guess | all · 23.48 (upper) · 120 s | all · 23.48 (upper) · 115 s |
+| Wolfe–Quapp, Reference, seed 42 | all · 50.93 (right) · 22 s | 72/75 · 45.82 (left) · 56 s |
+| Wolfe–Quapp, Reference, seed 1 | all · 50.93 (right) · 15 s | all · 50.93 (right) · 32 s |
+
+Every run converged. Wolfe–Quapp has two channels and the seed decides which one a run
+refines (table above); with seed 42 the two backends picked different channels, as two
+seeds of one backend do.
+
+Runs are not bit-identical across backends: noise streams and initial weights differ, as
+between two seeds. The NumPy engine has no z coordinate, so the OpenMM-only z restraint
+does not apply. The OpenMM backend needs `conda install -c conda-forge openmm pytorch` in
+the same environment; the app offers it only when both import.
+
 To run against a PathGennie checkout instead of the installed package, set
 `PATHGENNIE_SOURCE=/path/to/PathGennie` (a copy placed at
 `PathGennie/examples/refinement_protocol/protocol_web` finds its checkout by itself).
-Tests: `python -m pytest tests/`. The Wolfe–Quapp protocol test compares against example
-YAML files of the PathGennie development tree and is skipped where they are absent.
+Tests: `python -m pytest tests/`. With NumPy only, the OpenMM/PyTorch parity tests, the
+SciPy cross-check and the Wolfe–Quapp YAML test (it needs the PathGennie development tree)
+are skipped.
 
-`run.sh` finds a Python with OpenMM, NumPy, PyYAML and PyTorch (`PATHGENNIE_PYTHON`,
-the active conda env, then `~/Soft/miniconda3/envs/pathgennie`), checks that it
-imports PathGennie from this checkout, and pins BLAS/OpenMP to one thread. Nothing
-needs installing; Plotly 3.0.1 is bundled under its MIT licence, so the app works
-offline.
+`run.sh` finds a Python with NumPy (`PATHGENNIE_PYTHON`, the active conda env,
+`~/Soft/miniconda3/envs/pathgennie`, then `python3`), checks that it imports PathGennie,
+reports the available backends and pins BLAS/OpenMP to one thread.
 
 ## Using it
 
@@ -91,15 +135,16 @@ directory with `model.import_recorded_run(run_dir, 'demo.json')`.
 ## Protocol and units
 
 Coordinates nm, energy kJ/mol, temperature K, time ps, friction ps⁻¹, mass Da.
-OpenMM (Reference platform; `LangevinMiddleIntegrator`, or `BrownianIntegrator` for the Wolfe–Quapp protocol) integrates the potential plus
-a 50000·z² kJ/mol/nm² confinement term.
+The engine integrates the potential with the Langevin-middle update, or the Brownian one
+for the Wolfe–Quapp protocol (NumPy, or OpenMM's integrators on the Reference platform with
+an extra 50000·z² kJ/mol/nm² confinement term).
 
 1. **Discovery**: walkers target the end point in (x, y) (τ₁=5, τ₂=2, 20 trials,
    σ=0.1); arrival within 0.15 nm. Arrivals are smoothed into the initial path.
 2. **Iteration k**: walkers are driven with the whole-path CV [s, z] of the
    previous path. *CV sampling* chooses **Target** (default: head for [s, z] = [1, 0]
    from the start) or **Hybrid** (escape from the start in [s, z] until s ≥ the
-   switch, then target [1, 0]; full OpenMM states pass between the phases). There is
+   switch, then target [1, 0]; full engine states, velocities included, pass between the phases). There is
    no stochastic resetting. A **z cap** (default 0.05 nm², 0 = off; at least the
    arrival |z| tolerance) subtracts 100 progress units per nm² of |z| above the cap
    from a trial's score, so softmax selection keeps walkers within a tube of radius
@@ -130,7 +175,7 @@ a 50000·z² kJ/mol/nm² confinement term.
 `../surface.yaml`), in physical units. Its toy energies are in units of the energy scale
 E₀, and its kT values map to temperatures: refinement kT 0.3 → E₀ = k_B·300 K/0.3 =
 8.314 kJ/mol; discovery kT 1.0 → 1000 K. The toy engine is overdamped Euler–Maruyama, the
-same update as OpenMM's `BrownianIntegrator`, equal when dt/(m·γ) = 0.002/E₀
+same update as the Brownian integrator, equal when dt/(m·γ) = 0.002/E₀
 (24.06 fs at 10 Da, 10 ps⁻¹). The z restraint is lowered to m·γ/(2·dt) so that the
 explicit step stays stable. The protocol:
 
@@ -167,8 +212,8 @@ mean of the walkers then held the path there.
 Potentials: Müller–Brown (the standard four Gaussian terms, times the energy scale);
 Wolfe–Quapp, s·(x⁴+y⁴−2x²−4y²+xy+tₓx+tᵧy); three-hole (Metzner, Schütte & Vanden-Eijnden,
 J. Chem. Phys. 125, 084110, 2006), s·(3e^(−x²−(y−⅓)²) − 3e^(−x²−(y−5/3)²) − 5e^(−(x−1)²−y²)
-− 5e^(−(x+1)²−y²) + 0.2x⁴ + 0.2(y−⅓)⁴ + tₓx + tᵧy). The NumPy energies and OpenMM forces use
-the same expressions (checked in `tests/test_protocol_web.py`).
+− 5e^(−(x+1)²−y²) + 0.2x⁴ + 0.2(y−⅓)⁴ + tₓx + tᵧy). The NumPy energies, analytic
+gradients and OpenMM forces use the same expressions (checked in `tests/test_protocol_web.py`).
 
 **Three-hole.** Endpoints are the deep minima (∓1.048, −0.042). Two channels join them: an
 upper one over the saddles (±0.617, 1.103) through a shallow minimum (0, 1.537), barrier
@@ -196,7 +241,8 @@ downsampled curves; full arrays stay in `runs/<id>/`.
 `run.sh` launcher · `server.py` loopback HTTP server, worker processes, batch mode
 (gzip and ETag caching; the Plotly bundle is cached by the browser) · `model.py`
 potentials, configuration and validation, the protocol driver, browser payloads ·
-`protocol.py` numerical core (OpenMM engine, path CV, sampling, consensus, ZTS) ·
+`protocol.py` numerical core (engines, path CV, sampling, consensus, ZTS) · `lite.py`
+NumPy engine, consensus network and clustering ·
 `static/` interface (monochrome: layers are told apart by grey level, width and dash
 pattern) · `demo.json` recorded reference run · `runs/` your runs
 (git-ignored). The server binds to 127.0.0.1 only and refuses cross-origin POSTs.

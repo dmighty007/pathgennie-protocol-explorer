@@ -8,7 +8,7 @@
 #                                 run a configuration exported from the app, no browser;
 #                                 results land in runs/<id>/ and appear in the app's run list
 #
-# PATHGENNIE_PYTHON selects the interpreter (needs OpenMM, NumPy, PyYAML, PyTorch, SciPy).
+# PATHGENNIE_PYTHON selects the interpreter (needs NumPy; OpenMM + PyTorch only for the optional OpenMM backend).
 # PATHGENNIE_SOURCE points to a PathGennie checkout; without it the installed package is used.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,10 +20,10 @@ candidates=("${PATHGENNIE_PYTHON:-}" "${CONDA_PREFIX:+$CONDA_PREFIX/bin/python}"
 python=""
 for c in "${candidates[@]}"; do
   [[ -n "$c" && -x "$c" ]] || continue
-  if "$c" -c 'import openmm, numpy, yaml, torch, scipy' 2>/dev/null; then python="$c"; break; fi
+  if "$c" -c 'import numpy' 2>/dev/null; then python="$c"; break; fi
 done
 if [[ -z "$python" ]]; then
-  echo "run.sh: no Python with OpenMM, NumPy, PyYAML, PyTorch and SciPy found." >&2
+  echo "run.sh: no Python with NumPy found." >&2
   echo "        Set PATHGENNIE_PYTHON=/path/to/python and retry." >&2
   exit 1
 fi
@@ -36,5 +36,5 @@ fi
 
 # One thread per worker: sampling is serial, and BLAS/OpenMP oversubscription only slows it.
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
-echo "Python: $python"
+echo "Python: $python  (backends: $("$python" -c "import sys; sys.path.insert(0, '$here'); import protocol; print(', '.join(protocol.available_backends()))" 2>/dev/null))"
 exec "$python" "$here/server.py" "$@"

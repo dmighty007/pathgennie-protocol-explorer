@@ -3,20 +3,33 @@ from pathlib import Path
 import sys,json
 import numpy as np
 import pytest
-pytest.importorskip('openmm')
-from openmm import unit
+import importlib.util
+HEAVY=all(importlib.util.find_spec(m) for m in ('openmm','torch'))
+heavy=pytest.mark.skipif(not HEAVY,reason='OpenMM backend: needs openmm and torch')
 APP=Path(__file__).resolve().parents[1]
 ROOT=APP.parent   # examples/refinement_protocol when this folder sits in the PathGennie checkout
-sys.path[:0]=[str(APP)]
+APP_DIR=APP
+sys.path[:0]=[str(APP_DIR)]
 from model import defaults,validate,potential_for,run_protocol,surface
 from protocol import make_engine
 
 
 @pytest.mark.parametrize('kind',['muller_brown','wolfe_quapp','three_hole'])
+def test_analytic_gradients_match_finite_differences(kind):
+    c=defaults(kind);p=potential_for(dict(c,tilt_x=.3,tilt_y=-.2));b=surface(c,4)['bounds'];h=1e-6
+    X=np.random.default_rng(0).uniform([b[0],b[2]],[b[1],b[3]],(100,2))
+    fd=np.stack([(p.energy(X+h*e)-p.energy(X-h*e))/(2*h) for e in np.eye(2)],-1)
+    np.testing.assert_allclose(p.gradient(X),fd,rtol=1e-6,atol=1e-6*np.abs(fd).max())
+    assert p.gradient(X[0]).shape==(2,)
+
+
+@heavy
+@pytest.mark.parametrize('kind',['muller_brown','wolfe_quapp','three_hole'])
 def test_numpy_energy_and_openmm_force_match_for_switchable_potentials(kind):
+    from openmm import unit
     c=defaults(kind);p=potential_for(c)
-    engine,_=make_engine(dict(energy_scale=c['energy_scale'],temperature_K=300.,friction_per_ps=10.,timestep_ps=.002,mass_Da=10.,z_restraint_kJ_mol_nm2=50000.,platform='Reference',seed=42),p)
-    xy=np.array([.2,.3]);engine.create_state(np.array([[*xy,0.]])*unit.nanometer)
+    engine,_=make_engine(dict(energy_scale=c['energy_scale'],temperature_K=300.,friction_per_ps=10.,timestep_ps=.002,mass_Da=10.,z_restraint_kJ_mol_nm2=50000.,platform='Reference',seed=42,backend='openmm'),p)
+    xy=np.array([.2,.3]);engine.create_state(np.array([[*xy,0.]]))
     s=engine.sim.context.getState(getEnergy=True,getForces=True)
     expected=float(np.asarray(p.energy(xy)).ravel()[0])
     np.testing.assert_allclose(s.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole),expected,rtol=1e-12)
@@ -57,7 +70,7 @@ def test_fresh_real_run_retains_raw_smoothed_and_fitted_paths(tmp_path):
 def test_explorer_does_not_import_example_notebook_helpers():
     import subprocess
     code="import sys,server,model;print(sorted({'mb_figure_like','surface_zts','surface_generation'}&set(sys.modules)))"
-    out=subprocess.run([sys.executable,'-c',code],cwd=APP,capture_output=True,text=True,check=True).stdout
+    out=subprocess.run([sys.executable,'-c',code],cwd=APP_DIR,capture_output=True,text=True,check=True).stdout
     assert out.strip()=='[]'
 
 
@@ -117,9 +130,9 @@ def test_unknown_channel_mode_is_rejected():
 
 
 def test_wolfe_quapp_follows_the_surface_example_protocol_in_physical_units():
-    import yaml
     if not (ROOT/'surface_generation.yaml').exists():
         pytest.skip('needs the surface example YAML files of the PathGennie checkout')
+    yaml=pytest.importorskip('yaml')
     c=defaults('wolfe_quapp','reference');kB=.0083144626
     gen=yaml.safe_load((ROOT/'surface_generation.yaml').read_text());ref=yaml.safe_load((ROOT/'surface.yaml').read_text())
     assert c['energy_scale']==pytest.approx(kB*c['temperature_K']/ref['sampler']['options']['kT'],rel=1e-3)
@@ -131,13 +144,14 @@ def test_wolfe_quapp_follows_the_surface_example_protocol_in_physical_units():
     assert (c['nodes'],c['discovery_walkers'],c['consensus_mode'])==(gen['nodes'],1,'median')
 
 
-def test_brownian_engine_reproduces_the_toy_engine_drift():
+@pytest.mark.parametrize('backend',['numpy',pytest.param('openmm',marks=heavy)])
+def test_brownian_engine_reproduces_the_toy_engine_drift(backend):
     from protocol import make_engine
     from pathgennie.core.toy import wolfe_quapp_gradient
     c=defaults('wolfe_quapp')
     e,_=make_engine(dict(energy_scale=c['energy_scale'],temperature_K=1e-3,friction_per_ps=c['friction_per_ps'],timestep_ps=c['timestep_ps'],
-        mass_Da=c['mass_Da'],z_restraint_kJ_mol_nm2=5e4,platform='Reference',seed=1,integrator='brownian'),potential_for(c))
-    x=np.array([.3,-.4]);h=e.create_state(np.array([[*x,0.]])*unit.nanometer)
+        mass_Da=c['mass_Da'],z_restraint_kJ_mol_nm2=5e4,platform='Reference',seed=1,integrator='brownian',backend=backend),potential_for(c))
+    x=np.array([.3,-.4]);h=e.create_state(np.array([[*x,0.]]))
     got=e.get_coords(e.run_segment(h,10,randomize_velocities=False,seed=3))[0,:2]/10
     for _ in range(10):x=x-.002*wolfe_quapp_gradient(x)
     np.testing.assert_allclose(got,x,atol=5e-4)
@@ -210,3 +224,99 @@ def test_drawn_initial_path_replaces_discovery(tmp_path):
     np.testing.assert_array_equal(p[[0,-1]],[c['start'],c['end']])
     assert p[:,1].max()>1.4   # the drawn route through the upper channel is kept
     assert json.loads((tmp_path/'config.json').read_text())['initial_path']==guess
+
+
+ENG=dict(friction_per_ps=10.,timestep_ps=.002,mass_Da=10.,seed=1,platform='Reference')
+
+
+@heavy
+@pytest.mark.parametrize('kind',['muller_brown','three_hole'])
+def test_numpy_langevin_follows_openmm_langevin_middle(kind):
+    """Same state, negligible noise: the NumPy update is OpenMM's LangevinMiddleIntegrator."""
+    from openmm import unit
+    from protocol import xy
+    c=defaults(kind);p=potential_for(c);x0=np.array(c['start'])+[.15,.1]
+    o,_=make_engine(dict(ENG,temperature_K=1e-9,backend='openmm'),p);h=o.create_state(np.array([[*x0,0.]]))
+    v0=o._cache[h].getVelocities(asNumpy=True).value_in_unit(unit.nanometer/unit.picosecond)[0,:2]
+    ref=xy(o.get_coords(o.run_segment(h,200,randomize_velocities=False,seed=3)))
+    n,_=make_engine(dict(ENG,temperature_K=1e-9,backend='numpy'),p);g=n.create_state(np.array([[*x0,0.]]));n._cache[g]=(x0.copy(),v0.copy())
+    got=xy(n.get_coords(n.run_segment(g,200,randomize_velocities=False,seed=3)))
+    assert np.linalg.norm(ref-x0)>.05
+    np.testing.assert_allclose(got,ref,atol=1e-6)
+
+
+@pytest.mark.parametrize('integrator',['langevin','brownian'])
+def test_numpy_engine_samples_the_boltzmann_distribution(integrator):
+    """Harmonic well k = 1000 kJ/mol/nm^2 at 300 K: <x^2> = kT/k per coordinate."""
+    from lite import NumpyEngine,KB
+    class Harmonic:
+        def gradient(self,x):return 1000.*np.asarray(x)
+    dt=.002 if integrator=='langevin' else .0005
+    e=NumpyEngine(Harmonic(),temperature_K=300.,friction_per_ps=10.,timestep_ps=dt,mass_Da=10.,integrator=integrator,seed=0)
+    h=e.create_state([0.,0.]);xs=[]
+    for seed in np.random.default_rng(11).integers(1,2**31,12000):   # large random seeds, as the driver draws them
+        h2=e.run_segment(h,10,randomize_velocities=False,seed=int(seed));e.release(h);h=h2;xs.append(e._cache[h][0])
+    var=np.var(np.array(xs[500:]),axis=0)
+    np.testing.assert_allclose(var,KB*300./1000.,rtol=.1)
+
+
+@heavy
+def test_numpy_consensus_is_the_pytorch_network():
+    """From identical weights the NumPy port trains to the PyTorch curve."""
+    import torch
+    from lite import NumpyConsensus
+    from pathrefinement.ensemblerefiner import EnsemblePathRefinerFast as E
+    torch.set_default_dtype(torch.float64)
+    try:
+        t=np.linspace(0,1,80);curves=[np.column_stack([2*t-1+.01*k,np.sin(np.pi*t)*(1+.05*k)]) for k in range(5)]
+        start,end=np.array([-1.,0.]),np.array([1.,0.]);H,ep=32,300
+        init=NumpyConsensus(H,seed=0,dtype=np.float64)._init(2)
+        n=NumpyConsensus(H,dtype=np.float64);n._init=lambda d:[a.copy() for a in init]
+        n.fit(curves,start,end,epochs=ep,lr=1e-3,patience=1000,smoothness_weight=1e-3,consensus_mode='median')
+        net=E._PathNet(2,start,end,H).double()
+        with torch.no_grad():
+            for lin,k in zip([net.net[0],net.net[2],net.net[4]],(0,2,4)):
+                lin.weight.copy_(torch.tensor(init[k].T));lin.bias.copy_(torch.tensor(init[k+1]))
+        al=np.stack([E._resample_uniform_s(c,100)[1] for c in curves]);tg=np.median(al,0)
+        w=1/(np.linalg.norm(al-tg[None],axis=2).mean(0)+1e-3);w=w/w.mean()
+        X=torch.linspace(0,1,100).view(-1,1);Y=torch.tensor(tg);W=torch.tensor(w[:,None]);G=torch.linspace(0,1,256).view(-1,1)
+        opt=torch.optim.Adam(net.parameters(),lr=1e-3)
+        for _ in range(ep):
+            sp=net(G);sd=sp[:-2]-2*sp[1:-1]+sp[2:]
+            loss=torch.mean(W*(net(X)-Y)**2)+1e-3*torch.mean(sd**2);opt.zero_grad();loss.backward();opt.step()
+        q=np.linspace(0,1,200)[:,None]
+        with torch.no_grad():ref=net(torch.tensor(q)).numpy()
+        np.testing.assert_allclose(n._forward(q,n.params)[0],ref,atol=1e-7)
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+
+def test_average_linkage_matches_scipy():
+    scipy=pytest.importorskip('scipy')
+    from scipy.cluster.hierarchy import fcluster,linkage
+    from scipy.spatial.distance import squareform
+    from lite import average_linkage
+    rng=np.random.default_rng(1)
+    for trial in range(30):
+        pts=np.r_[rng.normal(0,.1,(rng.integers(1,8),2)),rng.normal(1,.1,(rng.integers(1,8),2)),rng.normal([0,2],.3,(rng.integers(0,6),2))]
+        d=np.linalg.norm(pts[:,None]-pts[None],axis=-1)
+        for cut in (.2,.5,1.):
+            a=average_linkage(d,cut);b=fcluster(linkage(squareform(d,checks=False),'average'),cut,'distance')
+            assert len({(x,y) for x,y in zip(a,b)})==len(set(a))==len(set(b))   # same partition
+
+
+def test_numpy_backend_runs_without_openmm_torch_or_scipy(tmp_path):
+    """A whole run on the default backend never imports the heavy libraries."""
+    import subprocess
+    code=("import sys,json,model;c=model.defaults('three_hole');c.update(iterations=1,walkers=3,discovery_walkers=2,min_arrivals=2,"
+          "nodes=64,epochs=100,principal_images=64,max_cycle=1000,zts_iterations=20);d=model.run_protocol(c,sys.argv[1]);"
+          "print(json.dumps([sorted({'openmm','torch','scipy'}&set(sys.modules)),d['config']['backend'],len(d['stages'])]))")
+    out=subprocess.run([sys.executable,'-c',code,str(tmp_path)],cwd=APP_DIR,capture_output=True,text=True,check=True).stdout
+    assert json.loads(out.strip().splitlines()[-1])==[[],'numpy',3]
+
+
+@heavy
+def test_openmm_backend_still_runs(tmp_path):
+    c=defaults('three_hole');c.update(backend='openmm',iterations=1,walkers=3,discovery_walkers=2,min_arrivals=2,nodes=64,epochs=100,principal_images=64,max_cycle=1000,zts_iterations=20)
+    d=run_protocol(c,tmp_path)
+    assert d['config']['backend']=='openmm' and d['stages'][1]['arrivals']>=2

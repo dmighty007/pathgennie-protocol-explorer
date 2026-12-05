@@ -11,7 +11,7 @@ const LAYERS = [
   ['consensus', 'Consensus path', C.consensus, 'solid', 3.4], ['zts', 'ZTS (relaxed)', C.zts, 'dashdot', 2], ['reference', 'Reference MEP', C.reference, 'dot', 2.4]];
 const SVG_DASH = {solid: '', dash: '6 3', dot: '1.6 2.4', dashdot: '6 2.4 1.6 2.4', longdash: '10 3', longdashdot: '10 2.4 1.6 2.4'};
 const swatch = (color, dash, width) => `<svg viewBox="0 0 28 8" aria-hidden="true"><line x1="0" y1="4" x2="28" y2="4" stroke="${color}" stroke-width="${Math.min(width, 3.4)}" stroke-dasharray="${SVG_DASH[dash] || ''}"/></svg>`;
-const SELECTS = [['protocol', 'protocol'], ['cv_mode', 'cv-mode'], ['integrator', 'integrator'], ['consensus_mode', 'consensus-mode'], ['channel', 'channel']];
+const SELECTS = [['backend', 'backend'], ['protocol', 'protocol'], ['cv_mode', 'cv-mode'], ['integrator', 'integrator'], ['consensus_mode', 'consensus-mode'], ['channel', 'channel']];
 const MONO = '"JetBrains Mono", "IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace';
 const FONT = {family: MONO, size: 11, color: '#000'};
 const GRID = '#e4e4e4';
@@ -81,7 +81,8 @@ function setForm(c) {
   // Older run files predate some settings; fill them from the defaults of their potential and preset.
   // Files from before the z-cap option were sampled hybrid and uncapped.
   c = {...state.catalog.defaults[c.potential][c.preset || 'quick'], cv_mode: 'hybrid', z_cap_nm2: 0, channel: 'all',
-    protocol: 'whole_path', integrator: 'langevin', discovery_temperature_K: c.temperature_K, consensus_mode: 'mean', ...c};
+    protocol: 'whole_path', integrator: 'langevin', discovery_temperature_K: c.temperature_K, consensus_mode: 'mean', backend: 'openmm', ...c};
+  if (!state.catalog.available.includes(c.backend)) c = {...c, backend: 'numpy'};   // e.g. an OpenMM run opened without OpenMM
   state.config = structuredClone(c);
   state.guess = c.initial_path || null; renderGuessBox();
   for (const [key, id] of SELECTS) $(id).value = c[key];
@@ -117,7 +118,8 @@ function setHeader() {
   const mode = {s: 'drive s', target: 'target (s, z)', hybrid: 'hybrid (s, z)'}[c.cv_mode || 'hybrid'];
   const dyn = (c.integrator || 'langevin') === 'brownian' ? 'Brownian' : 'Langevin';
   const disc = c.discovery_temperature_K && c.discovery_temperature_K !== c.temperature_K ? ` (discovery ${c.discovery_temperature_K} K)` : '';
-  $('run-subtitle').textContent = `${potentialName(c.potential)} · ${dyn} ${c.temperature_K} K${disc} · Δt ${+(c.timestep_ps * 1000).toFixed(2)} fs · `
+  const engine = (c.backend || 'openmm') === 'numpy' ? 'NumPy' : 'OpenMM';
+  $('run-subtitle').textContent = `${potentialName(c.potential)} · ${engine} ${dyn} ${c.temperature_K} K${disc} · Δt ${+(c.timestep_ps * 1000).toFixed(2)} fs · `
     + `${c.walkers} walkers · ${c.nodes} nodes · ${mode}${c.z_cap_nm2 > 0 ? `, z cap ${c.z_cap_nm2} nm²` : ''} · ${c.consensus_mode || 'mean'} consensus · seed ${c.seed}`;
   const tag = $('source-tag');
   tag.textContent = state.job ? 'Live run' : d.preview ? 'Not sampled yet' : state.source === 'demo' ? 'Recorded reference run' : 'Saved run';
@@ -507,7 +509,7 @@ function setDownload(href, label, filename) {
 function setBusy(busy) {
   document.body.classList.toggle('busy', busy);
   $('run').disabled = busy; $('stop').disabled = !busy;
-  for (const el of document.querySelectorAll('#config-form input, #potential, #quick, #reference, #saved, #cv-mode, #channel, #protocol, #integrator, #consensus-mode, #probe, #guess button')) el.disabled = busy;
+  for (const el of document.querySelectorAll('#config-form input, #potential, #quick, #reference, #saved, #cv-mode, #channel, #protocol, #integrator, #consensus-mode, #backend, #probe, #guess button')) el.disabled = busy;
   if (busy) setProbe(false);
   if (!busy) updateCvNote();
 }
@@ -696,6 +698,10 @@ function togglePresent() {
 
 async function init() {
   state.catalog = await api('/api/catalog');
+  for (const [key, label] of Object.entries(state.catalog.backends)) {
+    const o = new Option(label + (state.catalog.available.includes(key) ? '' : ' (not installed)'), key);
+    o.disabled = !state.catalog.available.includes(key); $('backend').append(o);
+  }
   setForm(state.catalog.defaults.muller_brown.quick);
   const runs = await refreshRuns();
   if (state.catalog.demo) await loadDemo(); else await preview();
