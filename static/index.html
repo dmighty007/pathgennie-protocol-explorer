@@ -30,7 +30,7 @@
       <label>Walkers / ensemble<input name="walkers" type="number" min="2" max="24" required></label>
       <label class="span-2">Protocol<select id="protocol"><option value="surface">Single discovery trajectory, s-driven (Wolfe–Quapp surface example)</option><option value="whole_path">Discovery consensus, whole-path [s, z] (Müller–Brown figure)</option></select></label>
       <label class="span-2">CV sampling<select id="cv-mode"><option value="s">Drive s only</option><option value="target">Target (s, z) from the start</option><option value="hybrid">Hybrid: escape in (s, z), then target</option></select></label>
-      <label>z cap · nm²<input name="z_cap_nm2" type="number" step="any" min="0" max="1" title="0 = off. Trials with |z| above the cap are penalised so walkers stay near the path."></label>
+      <label>z cap · nm²<input name="z_cap_nm2" type="number" step="any" min="0" max="1" title="0 = off. Soft score penalty on trial endpoints with |z| above the cap; no confining force or hard distance bound."></label>
       <label id="switch-field">Hybrid switch s<input name="hybrid_switch_s" type="number" step="any" min="0.05" max="0.95"></label>
     </div>
     <p class="hint" id="cv-note"></p>
@@ -67,8 +67,13 @@
       <label>Patience<input name="patience" type="number" min="1" max="200"></label>
       <label>Smoothness weight<input name="smoothness_weight" type="number" step="any" min="0" max="1"></label>
       <label>Consensus<select id="consensus-mode"><option value="median">Median</option><option value="mean">Mean</option></select></label>
+      <label class="span-2">Trajectory alignment<select id="trajectory-alignment" title="DTW preserves trajectory order, aligns walkers with different progress rates and uses a medoid-initialised temporal consensus."><option value="arc">Arc length</option><option value="dtw">DTW temporal consensus</option></select></label>
+      <label>DTW window<input name="dtw_window" type="number" step="any" min="0.05" max="1" title="Maximum warping band as a fraction of the sequence length. Larger values allow more timing variation."></label>
+      <label>DTW iterations<input name="dtw_iterations" type="number" min="1" max="30"></label>
+      <label class="span-2">DTW smoothing<input name="dtw_smoothness" type="number" step="any" min="0" max="100000000" title="Curvature penalty for DTW fits. Larger values suppress wiggles; 0 adds no extra penalty. Direct fits also use Direct smoothing."></label>
+      <label class="span-2">Start-basin radius · nm<input name="dtw_trim_radius_nm" type="number" step="any" min="0" max="1" title="DTW uses the segment after the last visit within this distance of the starting point. 0 preserves all residence. Raw trajectories remain available."></label>
       <label>Consensus fit<select id="consensus-fit" title="Neural: PathGennie's network, trained by Adam. Direct: the same objective (weighted misfit + smoothness, pinned ends) solved exactly, in milliseconds."><option value="neural">Neural network</option><option value="spline">Direct solve</option></select></label>
-      <label>Network start<select id="network-init" title="Warm: start each fit from the previous fit's network (fewer epochs). Random: fresh weights each fit, as in PathGennie."><option value="random">Random</option><option value="warm">Previous fit</option></select></label>
+      <label>Network start<select id="network-init" title="Warm: continue from the previous fit's best weights. Random: fresh weights each fit, as in PathGennie."><option value="random">Random</option><option value="warm">Previous fit</option></select></label>
       <label>Direct smoothing<input name="spline_smoothing" type="number" step="any" min="0" max="100000000" title="Penalty weight of the direct solve. Calibrated: 300000 (Müller–Brown, three-hole), 3000 (Wolfe–Quapp surface protocol). 0 uses the network's smoothness weight (too rough)."></label>
       <label>Consensus from<select id="channel"><option value="largest">Largest channel</option><option value="all">All arrivals</option></select></label>
       <label>Channel gap · nm<input name="channel_gap_nm" type="number" step="any" min="0.02" max="2" title="Curves whose mean separation exceeds this belong to different channels"></label></div></details>
@@ -94,7 +99,7 @@
 <main>
   <header class="topbar">
     <div class="title-block">
-      <div class="eyebrow" id="source-tag">Recorded run</div>
+      <div class="eyebrow" id="source-tag">Potential preview</div>
       <h1 id="run-title">Loading…</h1>
       <p id="run-subtitle"></p>
     </div>
@@ -153,6 +158,7 @@
       <div class="card-head"><div><h2><span class="fig">Fig. 2</span>From trajectory to path</h2><p>Raw walker → principal curve → neural consensus</p></div></div>
       <div id="smoothing-plot" class="plot half" aria-label="Raw and smoothed trajectories"></div>
       <div class="blend"><label for="blend">Raw</label><input id="blend" type="range" min="0" max="100" value="100"><label for="blend">Smoothed</label></div>
+      <p class="note" id="fit-note" aria-live="polite"></p>
     </article>
     <article class="card">
       <div class="card-head"><div><h2><span class="fig">Fig. 3</span>Energy along the path</h2><p>V − V(start) against normalised arc length</p></div></div>
@@ -169,10 +175,10 @@
   <footer>
     <details><summary>What the stages are</summary>
       <p><b>Discovery</b> targets the end point in (x, y) (τ₁=5, τ₂=2, 20 trials, σ=0.1, arrival within 0.15 nm); its arrivals are smoothed into the initial path. <b>Initial guess</b> replaces discovery when a path is drawn on the surface (✎ Draw initial path): it is joined to the start and end, resampled to the path nodes and used as the first driving path.
-      Two protocols. <b>Wolfe–Quapp surface example</b> (PathGennie's surface_generation.yaml and surface.yaml): discovery runs one PathGennie trajectory at the discovery temperature (τ₁=2, τ₂=4, 10 trials, σ=0.1, arrival within 0.12 nm) and that trajectory, resampled, is the initial path; refinement walkers drive s → 1 only (arrival |s−1| ≤ tolerance), λ scale 0.3, median consensus; dynamics are Brownian, the same update as the toy engine. The route found depends on the random discovery trajectory. <b>Müller–Brown figure</b>: the discovery walkers' consensus is the initial path.
-      <b>Iteration k</b> samples walkers with the whole-path CV [s, z] of the previous path: driving s only, targeting [1, 0] from the start, or (hybrid) escaping until s ≥ the switch and then targeting [1, 0]; full states (positions and velocities) pass between phases; no stochastic resetting. With a z cap, trials with |z| above the cap lose 100 progress units per nm² of excess, so selection keeps walkers inside the tube (the unbiased τ₂ segment can overshoot slightly; each walker's max |z| is listed). Each arrival is then smoothed with a principal curve and a mean or median neural consensus is fitted, optionally only to the most populated channel (smoothed curves are clustered by mean separation, cut at the channel gap) so that two routes are never averaged into a path over the ridge between them; walkers of other channels are drawn dashed. In the Müller–Brown protocol the first CV ensemble uses τ₁=5, τ₂=10, 5 trials and near-greedy σ=10⁻⁶; all other ensembles use the sidebar settings.
+      Two protocols. <b>Wolfe–Quapp surface example</b> (PathGennie's surface_generation.yaml and surface.yaml): discovery runs one PathGennie trajectory at the discovery temperature (τ₁=2, τ₂=4, 10 trials, σ=0.1, arrival within 0.12 nm) and the successful trajectory is smoothed and fitted to form the initial path; refinement walkers drive s → 1 only (arrival |s−1| ≤ tolerance), λ scale 0.3, median consensus; dynamics are Brownian, the same update as the toy engine. The route found depends on the random discovery trajectory. <b>Discovery consensus, whole-path</b>: the discovery walkers' consensus is the initial path. Wolfe–Quapp's whole-path profile uses three discovery walkers in Quick (five in Full), largest-channel consensus, target [s,z], a 0.05 nm² z cap, τ₁=5, τ₂=2, 20 trials and σ=0.01. Its first CV ensemble uses these same sampler settings.
+      <b>Iteration k</b> samples walkers with the whole-path CV [s, z] of the previous path: driving s only, targeting [1, 0] from the start, or (hybrid) escaping until s ≥ the switch and then targeting [1, 0]; full states (positions and velocities) pass between phases; no stochastic resetting. With a z cap, trials with |z| above the cap lose 100 progress units per nm² of excess, which favours proximity but imposes no hard distance bound or confining force; each walker's max |z| is listed. Each arrival is then smoothed with a principal curve and a mean or median neural consensus is fitted, optionally only to the most populated channel (smoothed curves are clustered by mean separation, cut at the channel gap) to reduce mixing of distinct routes; geometric clustering does not guarantee separation of all channels; walkers of other channels are drawn dashed. In the Müller–Brown protocol the first CV ensemble uses τ₁=5, τ₂=10, 5 trials and near-greedy σ=10⁻⁶; all other ensembles use the sidebar settings.
       <b>Final check</b> drives a last ensemble with the final path's CV; it feeds no consensus. <b>ZTS</b> relaxes the final consensus on the potential (zero-temperature string).
-      Capped walkers are shown but never enter a consensus. Energies are potential energies, not free energies. Playback is normalised trajectory progress, not physical time. The plots show downsampled curves; Download data has the full arrays.</p>
+      Capped walkers are shown but never enter a consensus. Energies are potential energies, not free energies. Trial selection and repeated velocity draws bias the paths: arrival fractions and playback do not measure rates, populations or physical-time kinetics. Playback interpolates stored cycle endpoints; the intermediate positions are visual only. The soft-min z can be negative and is not an exact squared distance. CV arrival need not imply Cartesian proximity to the product. ZTS convergence tests image movement, not the normal force; its normal-gradient residual is also reported. The plots show downsampled curves; Download data has the full arrays.</p>
     </details>
   </footer>
 </main>

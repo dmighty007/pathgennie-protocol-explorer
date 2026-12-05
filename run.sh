@@ -15,7 +15,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --open) open=1; shift ;;
-    --port) port="$2"; shift 2 ;;
+    --port)
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]{1,5}$ ]]; then
+        echo 'run.sh: --port requires an integer from 1 to 65535' >&2; exit 2
+      fi
+      port=$((10#$2))
+      if ((port < 1 || port > 65535)); then
+        echo 'run.sh: --port requires an integer from 1 to 65535' >&2; exit 2
+      fi
+      shift 2 ;;
     --batch)
       shift
       if command -v node >/dev/null; then exec node "$here/cli.js" "$@"; fi
@@ -25,9 +33,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for ((p = port; p < port + 10; p++)); do
-  if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then port=$p; break; fi
+found=0
+for ((p = port; p < port + 10 && p <= 65535; p++)); do
+  if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then port=$p; found=1; break; fi
 done
+if [[ $found == 0 ]]; then
+  echo 'run.sh: no free port in the requested range' >&2; exit 1
+fi
 url="http://127.0.0.1:$port"
 if command -v python3 >/dev/null; then
   serve=(python3 -m http.server "$port" --bind 127.0.0.1 --directory "$here/static")

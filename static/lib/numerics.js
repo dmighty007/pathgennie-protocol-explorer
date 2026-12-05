@@ -127,16 +127,18 @@ export class Engine {
   }
   /** Thermostat and velocity-randomisation temperature. */
   setTemperature(T) { this.temperature = T; this.kT = KB * T; }
-  /** Positions with Maxwell–Boltzmann velocities. */
+  /** Maxwell draws shifted to LFMiddle's stored half-step convention, as in OpenMM. */
   createState(point, rng) {
     const s = Math.sqrt(this.kT / this.mass);
-    return {x: point[0], y: point[1], vx: s * rng.normal(), vy: s * rng.normal()};
+    const g = this.integrator === 'langevin' ? this.potential.grad(...point) : [0, 0];
+    return {x: point[0], y: point[1], vx: s * rng.normal() + .5 * this.dt * g[0] / this.mass,
+      vy: s * rng.normal() + .5 * this.dt * g[1] / this.mass};
   }
   /** Integrate n steps from a state; the seed sets the velocity draw and the noise of this segment. */
   runSegment(state, n, {randomizeVelocities, seed}) {
     const rng = new Rng(seed, 7), {potential, dt, mass, friction, kT} = this;
     let {x, y, vx, vy} = state;
-    if (randomizeVelocities) { const s = Math.sqrt(kT / mass); vx = s * rng.normal(); vy = s * rng.normal(); }
+    if (randomizeVelocities) ({vx, vy} = this.createState([x, y], rng));
     if (this.integrator === 'langevin') {
       const a = Math.exp(-friction * dt), b = Math.sqrt(kT / mass * (1 - a * a)), h = .5 * dt;
       for (let i = 0; i < n; i++) {
@@ -154,7 +156,7 @@ export class Engine {
         vx = (nx - x) / dt; vy = (ny - y) / dt; x = nx; y = ny;
       }
     }
-    if (!(Number.isFinite(x) && Number.isFinite(y))) throw Error('Segment produced non-finite coordinates (unstable dynamics?)');
+    if (![x, y, vx, vy].every(Number.isFinite)) throw Error('Segment produced a non-finite state (unstable dynamics?)');
     return {x, y, vx, vy};
   }
 }
@@ -184,7 +186,7 @@ export const escapeMetric = start => cv => norm(cv.map((c, i) => c - start[i]));
 export const sTarget = () => cv => -Math.abs(cv[0] - 1);
 
 export const Z_CAP_SLOPE = 100;   // metric penalty per nm^2 of |z| above the cap; s spans [0, 1], so this dominates selection
-/** Penalise trials with |z| above the cap so selection keeps walkers inside the tube around the path. */
+/** Soft trial-score penalty on |z|. Neither a confining force nor a hard geometric bound. */
 export function zCapped(metric, zCap) {
   return cv => metric(cv) - (zCap > 0 ? Z_CAP_SLOPE * Math.max(0, Math.abs(cv[1]) - zCap) : 0);
 }
@@ -197,7 +199,11 @@ export function zCapped(metric, zCap) {
  */
 export function runDriver(engine, project, metric, converged, initial, {sigma, seed, tau1, tau2, maxTrial, maxCycle}) {
   const rng = new Rng(seed), drawSeed = () => rng.integer(1, 2147483647);
-  const evaluate = st => { const cv = project([st.x, st.y]); return {cv, metric: metric(cv)}; };
+  const evaluate = st => {
+    const cv = project([st.x, st.y]), value = metric(cv);
+    if (!cv.every(Number.isFinite) || !Number.isFinite(value)) throw Error('Non-finite trial metric');
+    return {cv, metric: value};
+  };
   let anchor = initial;
   const frames = [];
   let cycles = 0;
@@ -309,6 +315,116 @@ export class PrincipalCurve {
   }
 }
 
+/** Monotone, band-constrained DTW. Costs use squared coordinate distances in nm². */
+export function dtwAlignment(reference, sequence, window = .35) {
+  const valid = p => Array.isArray(p) && p.length >= 2 && p.every(q => Array.isArray(q) && q.length === 2 && q.every(Number.isFinite));
+  if (!valid(reference) || !valid(sequence)) throw Error('DTW requires finite paths with at least two points');
+  if (!Number.isFinite(window) || window < 0 || window > 1) throw Error('DTW window must be between 0 and 1');
+  const n = reference.length, m = sequence.length;
+  const band = Math.max(Math.abs(n - m), Math.ceil(window * Math.max(n, m)));
+  const costs = new Float64Array(n * m); costs.fill(Infinity);
+  const previous = new Uint8Array(n * m);
+  for (let i = 0; i < n; i++) for (let j = Math.max(0, i - band); j <= Math.min(m - 1, i + band); j++) {
+    const index = i * m + j, a = reference[i], b = sequence[j];
+    const local = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+    if (i === 0 && j === 0) { costs[index] = local; continue; }
+    let best = i && j ? costs[index - m - 1] : Infinity, direction = 0;
+    if (i && costs[index - m] < best) { best = costs[index - m]; direction = 1; }
+    if (j && costs[index - 1] < best) { best = costs[index - 1]; direction = 2; }
+    costs[index] = local + best; previous[index] = direction;
+  }
+  const squared_cost = costs[n * m - 1];
+  if (!Number.isFinite(squared_cost)) throw Error('No DTW alignment inside the selected window');
+  const path = []; let i = n - 1, j = m - 1;
+  for (;;) {
+    path.push([i, j]);
+    if (i === 0 && j === 0) break;
+    const direction = previous[i * m + j];
+    if (direction === 0) { i--; j--; } else if (direction === 1) i--; else j--;
+  }
+  path.reverse();
+  return {path, squared_cost, rms: Math.sqrt(squared_cost / path.length)};
+}
+
+/** Keep the last departure from the start basin; retain the complete input separately. */
+export function reactiveSegment(trajectory, radius = 0) {
+  if (!Number.isFinite(radius) || radius < 0) throw Error('Basin radius must be finite and non-negative');
+  let last = 0;
+  if (radius > 0) for (let i = 1; i < trajectory.length - 1; i++) {
+    if (Math.hypot(trajectory[i][0] - trajectory[0][0], trajectory[i][1] - trajectory[0][1]) <= radius) last = i;
+  }
+  return {points: trajectory.slice(last).map(p => [...p]), removed: last};
+}
+
+/** Order-preserving principal curve: DTW assignments replace unordered nearest-node projection. */
+export class TemporalPrincipalCurve extends PrincipalCurve {
+  constructor({window = .35, trim_radius = .15, ...settings} = {}) {
+    super(settings); Object.assign(this, {window, trim_radius});
+  }
+  fit(trajectory) {
+    const {points, removed} = reactiveSegment(trajectory, this.trim_radius);
+    this.removed = removed;
+    const start = trajectory[0].slice(), end = trajectory.at(-1).slice();
+    // Time-index interpolation bounds work without discarding the trajectory's ordering.
+    const input = [start, ...points, end], T = Math.min(320, Math.max(this.n_images, input.length));
+    const traj = interpPath(linspace(0, 1, T), linspace(0, 1, input.length), input);
+    let curve = resample(input, this.n_images);
+    for (let iteration = 0; iteration < this.n_iter; iteration++) {
+      const groups = Array.from({length: this.n_images}, () => []);
+      for (const [i, j] of dtwAlignment(curve, traj, this.window).path) groups[i].push(traj[j]);
+      const averaged = groups.map((g, i) => g.length ? meanOf(g) : curve[i].slice());
+      const next = averaged.map(p => p.slice());
+      for (let i = 1; i < next.length - 1; i++) for (let d = 0; d < 2; d++)
+        next[i][d] += this.lam * (averaged[i - 1][d] + averaged[i + 1][d] - 2 * averaged[i][d]);
+      next[0] = start.slice(); next[next.length - 1] = end.slice();
+      const change = Math.max(...next.map((p, i) => Math.hypot(p[0] - curve[i][0], p[1] - curve[i][1])));
+      curve = next;
+      if (change < this.tol) break;
+    }
+    return curve;
+  }
+}
+
+function groupedDtw(reference, sequence, window) {
+  const groups = Array.from({length: reference.length}, () => []);
+  const alignment = dtwAlignment(reference, sequence, window);
+  for (const [i, j] of alignment.path) groups[i].push(sequence[j]);
+  return {points: groups.map((g, i) => g.length ? meanOf(g) : reference[i].slice()), cost: alignment.squared_cost, length: alignment.path.length};
+}
+
+/** Medoid-initialised, DBA-style temporal alignment with one vote per walker per node. */
+export function temporalConsensus(trajectories, n = 100, mode = 'median', {start = null, end = null,
+  window = .35, iterations = 10} = {}) {
+  if (!trajectories.length || !Number.isInteger(n) || n < 2) throw Error('Temporal consensus requires trajectories and at least two nodes');
+  if (!['mean', 'median'].includes(mode)) throw Error('Unsupported temporal consensus mode');
+  if (!Number.isInteger(iterations) || iterations < 1) throw Error('DTW iterations must be a positive integer');
+  const sequences = trajectories.map(t => {
+    const points = [...(start ? [start] : []), ...t, ...(end ? [end] : [])];
+    return interpPath(linspace(0, 1, n), linspace(0, 1, points.length), points);
+  });
+  const distances = sequences.map(() => 0);
+  for (let i = 0; i < sequences.length; i++) for (let j = i + 1; j < sequences.length; j++) {
+    const cost = dtwAlignment(sequences[i], sequences[j], window).squared_cost;
+    distances[i] += cost; distances[j] += cost;
+  }
+  const medoid = distances.indexOf(Math.min(...distances));
+  let center = sequences[medoid].map(p => p.slice()), aligned, used = 0;
+  for (; used < iterations; used++) {
+    aligned = sequences.map(sequence => groupedDtw(center, sequence, window).points);
+    const next = center.map((_, i) => [0, 1].map(d => mode === 'median'
+      ? median(aligned.map(t => t[i][d])) : aligned.reduce((sum, t) => sum + t[i][d], 0) / aligned.length));
+    if (start) next[0] = start.slice();
+    if (end) next[n - 1] = end.slice();
+    const change = Math.max(...next.map((p, i) => Math.hypot(p[0] - center[i][0], p[1] - center[i][1])));
+    center = next;
+    if (change < 1e-5) { used++; break; }
+  }
+  const final = sequences.map(sequence => groupedDtw(center, sequence, window));
+  aligned = final.map(value => value.points);
+  return {consensus: center, aligned, medoid, iterations: used,
+    dtw_rms_nm: Math.sqrt(final.reduce((sum, value) => sum + value.cost, 0) / final.reduce((sum, value) => sum + value.length, 0))};
+}
+
 /* ---------------------------------------------------------------- neural consensus */
 
 const sigmoid = z => 1 / (1 + Math.exp(-z));
@@ -317,7 +433,8 @@ const sigmoid = z => 1 / (1 + Math.exp(-z));
  * EnsemblePathRefinerFast: a mean or median consensus of the arc-length-aligned curves, weighted by the
  * inverse spread, is fitted by a network t -> (1-t) start + t end + t(1-t) MLP(t) (Linear 1-H, SiLU,
  * Linear H-H, SiLU, Linear H-2; PyTorch's default initialisation) with Adam and a second-difference
- * smoothness penalty on 256 points; early stopping after `patience` epochs without a 1e-6 improvement.
+ * smoothness penalty on 256 points. Targets share the pinned endpoints. Relative convergence checks
+ * reduce the learning rate on plateaus, and the best evaluated weights are restored before returning.
  * One full batch per epoch, as with the original's batch size of 1024 over 100 samples.
  */
 export class EnsemblePathRefiner {
@@ -325,10 +442,11 @@ export class EnsemblePathRefiner {
   constructor({hidden_dim = 64, seed = 0, init = null} = {}) { this.H = hidden_dim; this.rng = new Rng(seed, 3); this.warm = init; }
 
   fit(trajectories, {epochs = 2000, lr = 1e-3, samples_per_traj = 100, start, end, patience = 100,
-    smoothness_weight = 1e-2, smoothness_points = 256, consensus_mode = 'median', onEpoch} = {}) {
-    const {n, consensus, weights} = consensusTargets(trajectories, samples_per_traj, consensus_mode);
+    smoothness_weight = 1e-2, smoothness_points = 256, consensus_mode = 'median', targets: suppliedTargets = null, onEpoch} = {}) {
     this.start = start ?? meanOf(trajectories.map(t => t[0]));
     this.end = end ?? meanOf(trajectories.map(t => t.at(-1)));
+    const targets = suppliedTargets ?? consensusTargets(trajectories, samples_per_traj, consensus_mode, {start: this.start, end: this.end});
+    const {n, consensus, weights} = targets;
     this.init();
     if (this.warm && this.warm.length === this.params.length && this.warm.every((w, j) => w.length === this.params[j].length))
       this.warm.forEach((w, j) => this.params[j].set(w));
@@ -338,7 +456,8 @@ export class EnsemblePathRefiner {
     const params = this.params, m = params.map(p => new Float64Array(p.length)), v = params.map(p => new Float64Array(p.length));
     const grads = params.map(p => new Float64Array(p.length)), dOut = new Float64Array(N * 2);
     const b1 = .9, b2 = .999, eps = 1e-8;
-    let best = Infinity, stall = 0, epoch = 0;
+    let best = Infinity, significant = Infinity, bestParams = null, stall = 0, epoch = 0, rate = lr;
+    this.lr_reductions = 0; this.stopping_reason = 'epoch limit';
     for (; epoch < epochs; epoch++) {
       const out = this.forward(ts);   // N x 2 predictions
       // data loss: mean over n x 2 of w (pred - y)^2
@@ -360,8 +479,20 @@ export class EnsemblePathRefiner {
       }
       smooth *= cs;
       const loss = data + smoothness_weight * smooth;
+      if (!Number.isFinite(loss)) throw Error('Neural fit produced a non-finite loss; reduce the learning rate');
+      if (epoch === 0) this.initial_loss = loss;
+      if (loss < best) { best = loss; bestParams = this.weights(); this.best_epoch = epoch + 1; }
+      // A fixed absolute tolerance stopped small but still improving fits prematurely.
+      if (!Number.isFinite(significant) || loss < significant - Math.max(1e-12, Math.abs(significant) * 1e-4)) {
+        significant = loss; stall = 0;
+      } else stall++;
+      onEpoch?.(epoch, loss);
+      if (stall >= patience) {
+        if (this.lr_reductions >= 2) { this.stopping_reason = 'converged'; break; }
+        rate *= .5; this.lr_reductions++; stall = 0; significant = best;
+      }
       this.backward(out, dOut, grads);
-      const bc1 = 1 - b1 ** (epoch + 1), bc2 = 1 - b2 ** (epoch + 1), step = lr / bc1, sq = Math.sqrt(bc2);
+      const bc1 = 1 - b1 ** (epoch + 1), bc2 = 1 - b2 ** (epoch + 1), step = rate / bc1, sq = Math.sqrt(bc2);
       for (let j = 0; j < params.length; j++) {
         const p = params[j], g = grads[j], mj = m[j], vj = v[j];
         for (let i = 0; i < p.length; i++) {
@@ -369,10 +500,13 @@ export class EnsemblePathRefiner {
           p[i] -= step * mj[i] / (Math.sqrt(vj[i]) / sq + eps);
         }
       }
-      onEpoch?.(epoch, loss);
-      if (loss < best - 1e-6) { best = loss; stall = 0; } else if (++stall > patience) break;
     }
     this.epochs = Math.min(epoch + 1, epochs);
+    // Include the last Adam step in the comparison, then restore the best evaluated fit.
+    const finalLoss = consensusLoss(ts => this.at(ts), targets, smoothness_weight, S).loss;
+    if (Number.isFinite(finalLoss) && finalLoss < best) { best = finalLoss; bestParams = this.weights(); this.best_epoch = this.epochs; }
+    bestParams.forEach((p, j) => params[j].set(p));
+    this.best_loss = best;
     return this;
   }
 
@@ -472,11 +606,17 @@ export class EnsemblePathRefiner {
 /**
  * The fitting targets of EnsemblePathRefinerFast: every curve resampled to n points of equal arc length,
  * their mean or median point by point, and weights 1/(spread + 1e-3) normalised to mean 1.
+ * Optional shared endpoints are joined before resampling and receive zero loss weight since they
+ * are fixed by the model; the interior weights retain the full normalisation.
  */
-export function consensusTargets(trajectories, n = 100, consensus_mode = 'median') {
+export function consensusTargets(trajectories, n = 100, consensus_mode = 'median', {start = null, end = null,
+  alignment = 'arc', dtw_window = .35, dtw_iterations = 10} = {}) {
   if (!trajectories.length) throw Error('No trajectories to fit.');
-  const aligned = trajectories.map(t => resampleUniqueArc(t, n));
-  const consensus = Array.from({length: n}, (_, k) => [0, 1].map(d => {
+  if (!['arc', 'dtw'].includes(alignment)) throw Error('Unsupported trajectory alignment');
+  const temporal = alignment === 'dtw' ? temporalConsensus(trajectories, n, consensus_mode,
+    {start, end, window: dtw_window, iterations: dtw_iterations}) : null;
+  const aligned = temporal?.aligned ?? trajectories.map(t => resampleUniqueArc([...(start ? [start] : []), ...t, ...(end ? [end] : [])], n));
+  const consensus = temporal?.consensus ?? Array.from({length: n}, (_, k) => [0, 1].map(d => {
     const v = aligned.map(a => a[k][d]);
     if (consensus_mode === 'mean') return v.reduce((x, y) => x + y, 0) / v.length;
     if (consensus_mode === 'median') return median(v);
@@ -484,8 +624,11 @@ export function consensusTargets(trajectories, n = 100, consensus_mode = 'median
   }));
   const spread = consensus.map((c, k) => aligned.reduce((s, a) => s + Math.hypot(a[k][0] - c[0], a[k][1] - c[1]), 0) / aligned.length);
   let weights = spread.map(s => 1 / (s + 1e-3));
-  const wm = weights.reduce((a, b) => a + b, 0) / n; weights = weights.map(w => w / wm);
-  return {n, consensus, weights};
+  // Fixed endpoints contribute no trainable error and must not consume the interior's weight.
+  if (start) weights[0] = 0;
+  if (end) weights[n - 1] = 0;
+  const wm = weights.reduce((a, b) => a + b, 0) / n; weights = weights.map(w => wm > 0 ? w / wm : 0);
+  return {n, consensus, weights, alignment, temporal};
 }
 
 /**
@@ -515,9 +658,9 @@ export function consensusLoss(curveAt, {n, consensus, weights}, smoothness_weigh
 export class SplineConsensus {
   constructor({grid = 1024, smoothing = null} = {}) { this.M = Math.max(16, grid); this.smoothing = smoothing; }
 
-  fit(trajectories, {samples_per_traj = 100, start, end, smoothness_weight = 1e-2, smoothness_points = 256, consensus_mode = 'median'} = {}) {
-    const targets = consensusTargets(trajectories, samples_per_traj, consensus_mode);
+  fit(trajectories, {samples_per_traj = 100, start, end, smoothness_weight = 1e-2, smoothness_points = 256, consensus_mode = 'median', targets: suppliedTargets = null} = {}) {
     start = start ?? meanOf(trajectories.map(t => t[0])); end = end ?? meanOf(trajectories.map(t => t.at(-1)));
+    const targets = suppliedTargets ?? consensusTargets(trajectories, samples_per_traj, consensus_mode, {start, end});
     this.S = smoothness_points;
     if (this.smoothing === 'gcv') {
       // generalised cross-validation over a log grid of weights, refined around the best
@@ -669,6 +812,19 @@ export function zeroTemperatureString(initialPath, potential, {n_images = 250, d
     for (let i = 0; i < n_images; i++) displacement = Math.max(displacement, Math.hypot(path[i][0] - old[i][0], path[i][1] - old[i][1]));
     if (displacement < tol) { converged = true; break; }
   }
-  return {path, info: {converged, iterations: Math.min(iteration + 1, n_iter), max_displacement: displacement,
+  // Small updates alone do not certify a MEP (e.g. when dt is tiny). Report the
+  // independent normal-gradient residual as well, in kJ/mol/nm. Tangents are discrete.
+  const gradients = path.map(p => [(E(p[0] + h, p[1]) - E(p[0] - h, p[1])) / (2 * h),
+    (E(p[0], p[1] + h) - E(p[0], p[1] - h)) / (2 * h)]);
+  const residuals = path.slice(1, -1).map((p, j) => {
+    const i = j + 1, dx = path[i + 1][0] - path[i - 1][0], dy = path[i + 1][1] - path[i - 1][1];
+    const length = Math.hypot(dx, dy), g = gradients[i];
+    return length > 0 ? Math.abs(g[0] * dy - g[1] * dx) / length : Math.hypot(...g);
+  });
+  return {path, info: {converged, convergence_criterion: 'max_image_displacement',
+    max_perpendicular_gradient: residuals.length ? Math.max(...residuals) : null,
+    rms_perpendicular_gradient: residuals.length ? Math.sqrt(residuals.reduce((s, r) => s + r * r, 0) / residuals.length) : null,
+    endpoint_gradient_norms: [Math.hypot(...gradients[0]), Math.hypot(...gradients.at(-1))],
+    iterations: Math.min(iteration + 1, n_iter), max_displacement: displacement,
     settings: {n_images, dt, n_iter, tol, gradient_step}}};
 }

@@ -1,6 +1,6 @@
 // Potentials, configuration, the protocol driver and the payloads the page shows.
 // Runs anywhere JavaScript does (a Web Worker in the app, gjs or Node for batch runs and tests).
-import {Engine, EnsemblePathRefiner, SplineConsensus, PathCV, PrincipalCurve, Rng, channels, escapeMetric, makePotential, resample,
+import {Engine, EnsemblePathRefiner, SplineConsensus, PathCV, PrincipalCurve, TemporalPrincipalCurve, Rng, channels, escapeMetric, makePotential, resample,
   runDriver, sTarget, targetMetric, zCapped, zeroTemperatureString, linspace, arcLength, consensusLoss, consensusTargets} from './numerics.js';
 
 export const LIVE_INTERVAL_MS = 250;   // least time between live-feed updates during sampling
@@ -17,7 +17,7 @@ export const POTENTIALS = {
   // and 300 K the two differ by 1.05 kT, so both are visited and the channel split is visible.
   three_hole: {name: 'Three-hole', formula: 's·(3 exp(−x²−(y−⅓)²) − 3 exp(−x²−(y−5/3)²) − 5 exp(−(x−1)²−y²) '
       + '− 5 exp(−(x+1)²−y²) + 0.2x⁴ + 0.2(y−⅓)⁴ + tₓx + tᵧy)',
-    bounds: [-2., 2., -1.5, 2.3], start: [-1.0481, -0.0421], end: [1.0481, -0.0421], energy_scale: 10., tilt_x: 0., tilt_y: 0.,
+    bounds: [-2., 2., -1.5, 2.3], start: [-1.0481, -0.0421], end: [1.0481, -0.0421], energy_scale: 50., tilt_x: 0., tilt_y: 0.,
     // Reference MEPs of both channels: ZTS from strings through these points.
     channels: {'Upper channel MEP': [[-.62, 1.1], [0., 1.54], [.62, 1.1]], 'Lower channel MEP': [[0., -.32]]}},
 };
@@ -27,6 +27,7 @@ export const CHANNELS = {all: 'All arrivals', largest: 'Largest channel'};
 export const CV_MODES = {hybrid: 'Hybrid: escape, then target', target: 'Target (s, z) from the start', s: 'Drive s only'};
 export const INTEGRATORS = {langevin: 'Langevin (LangevinMiddle)', brownian: 'Brownian (overdamped)'};
 export const CONSENSUS_MODES = {mean: 'Mean', median: 'Median'};
+export const ALIGNMENTS = {arc: 'Arc length', dtw: 'DTW temporal consensus'};
 export const CONSENSUS_FITS = {neural: 'Neural network (PathGennie)', spline: 'Direct solve (spline)'};
 export const NETWORK_INITS = {warm: 'Previous fit (warm start)', random: 'Random (PathGennie)'};
 export const PROTOCOLS = {whole_path: 'Whole-path [s, z] (Müller–Brown figure)',
@@ -39,21 +40,24 @@ export const PROTOCOLS = {whole_path: 'Whole-path [s, z] (Müller–Brown figure
 const SURFACE_PROTOCOL = {protocol: 'surface', integrator: 'brownian', timestep_ps: round(.002 * 10 * 10 / 8.314, 6),
   discovery_temperature_K: 1000., discovery_walkers: 1, cv_mode: 's', z_cap_nm2: 0., channel: 'all', consensus_mode: 'median',
   lambda_scale: .3, s_tolerance: .05, iterations: 5, walkers: 15, min_arrivals: 5, nodes: 128, principal_images: 128,
-  hidden_dim: 48, epochs: 5000, lr: 1e-3, smoothness_weight: 1e-2, patience: 50, tau1: 5, tau2: 5, max_trial: 8,
+  hidden_dim: 48, epochs: 5000, lr: 3e-3, smoothness_weight: 1e-2, patience: 100, tau1: 5, tau2: 5, max_trial: 8,
   max_cycle: 2000, sigma: .1, spline_smoothing: 3e3};
 
-export function defaults(potential = 'muller_brown', preset = 'quick') {
+export function defaults(potential = 'muller_brown', preset = 'quick', protocol = null) {
   const p = POTENTIALS[potential], q = preset === 'quick';
+  const selectedProtocol = protocol ?? p.protocol ?? 'whole_path';
+  if (!Object.hasOwn(PROTOCOLS, selectedProtocol)) throw Error('Choose a supported protocol');
   const base = {potential, preset, energy_scale: p.energy_scale, tilt_x: p.tilt_x, tilt_y: p.tilt_y, start: [...p.start],
     end: [...p.end], temperature_K: 300., friction_per_ps: 10., timestep_ps: .002, mass_Da: 10., seed: 42,
     iterations: q ? 3 : 10, walkers: q ? 6 : 15, discovery_walkers: q ? 3 : 5, min_arrivals: q ? 3 : 5,
-    nodes: q ? 128 : 750, epochs: q ? 700 : 5000, hidden_dim: 64,   // the Python app's Full preset used 512: too slow without PyTorch
+    nodes: potential === 'three_hole' ? 150 : q ? 128 : 750, epochs: q ? 700 : 5000, hidden_dim: 64,   // the Python app's Full preset used 512: too slow without PyTorch
     principal_images: q ? 128 : 500,
-    principal_lam: .1, principal_iterations: 50, principal_tol: 1e-5, lr: 5e-4, patience: 50, smoothness_weight: 1e-5,
+    principal_lam: .1, principal_iterations: 50, principal_tol: 1e-5, lr: 3e-3, patience: 100, smoothness_weight: 1e-5,
     tau1: 5, tau2: 20, max_trial: 10, max_cycle: q ? 5000 : 10000, sigma: .01, lambda_scale: 1., hybrid_switch_s: .5,
     s_tolerance: .001, z_tolerance_nm2: .05, cv_mode: 'target', z_cap_nm2: .05, channel: 'largest', channel_gap_nm: .3,
     protocol: 'whole_path', integrator: 'langevin', discovery_temperature_K: 300., consensus_mode: 'mean',
-    consensus_fit: 'neural', network_init: 'random',
+    consensus_fit: 'neural', network_init: 'random', alignment: 'arc', dtw_window: .35, dtw_iterations: 10,
+    dtw_trim_radius_nm: .15, dtw_smoothness: 3000,
     // Direct-solve penalty weight, calibrated end to end against the network (README); 0: the network's own weight.
     spline_smoothing: 3e5,
     zts_images: 250, zts_dt: .0001, zts_iterations: 3000, zts_tolerance: 1e-7,
@@ -61,19 +65,34 @@ export function defaults(potential = 'muller_brown', preset = 'quick') {
   if (p.protocol === 'surface') {
     Object.assign(base, SURFACE_PROTOCOL);
     if (q) Object.assign(base, {walkers: 8, min_arrivals: 4, epochs: 2000});
+    if (selectedProtocol === 'whole_path') Object.assign(base, {discovery_walkers: q ? 3 : 5,
+      cv_mode: 'target', z_cap_nm2: .05, channel: 'largest', tau1: 5, tau2: 2, max_trial: 20,
+      sigma: .01, max_cycle: q ? 5000 : 10000});
   }
+  base.protocol = selectedProtocol;
   return base;
+}
+
+/** Apply a protocol's defaults while retaining fields that were explicitly customised. */
+export function switchProtocol(values, protocol) {
+  const previous = defaults(values.potential, values.preset, values.protocol);
+  const next = defaults(values.potential, values.preset, protocol), result = {...values};
+  for (const key of Object.keys(next)) {
+    if (key === 'protocol' || JSON.stringify(values[key]) === JSON.stringify(previous[key])) result[key] = next[key];
+  }
+  return validate(result);
 }
 
 export const RANGES = {energy_scale: [.001, 100.], tilt_x: [-2., 2.], tilt_y: [-2., 2.], temperature_K: [1., 1500.],
   friction_per_ps: [.1, 100.], timestep_ps: [.000001, .1], mass_Da: [1., 100.], principal_lam: [0., .4],
   principal_tol: [1e-9, .1], lr: [1e-6, .01], smoothness_weight: [0., 1.], sigma: [1e-8, 1.], lambda_scale: [.001, 10.],
   hybrid_switch_s: [.05, .95], s_tolerance: [.0001, .1], z_tolerance_nm2: [.0001, 1.], z_cap_nm2: [0., 1.],
-  channel_gap_nm: [.02, 2.], spline_smoothing: [0, 1e8], discovery_temperature_K: [1., 3000.], zts_dt: [1e-7, .001], zts_tolerance: [1e-10, .01]};
+  channel_gap_nm: [.02, 2.], spline_smoothing: [0, 1e8], discovery_temperature_K: [1., 3000.], zts_dt: [1e-7, .001], zts_tolerance: [1e-10, .01],
+  dtw_window: [.05, 1.], dtw_trim_radius_nm: [0, 1.], dtw_smoothness: [0, 1e8]};
 export const INTEGERS = {iterations: [1, 30], walkers: [2, 24], discovery_walkers: [1, 10], min_arrivals: [1, 24],
   nodes: [16, 1000], epochs: [50, 10000], hidden_dim: [16, 512], principal_images: [16, 750], principal_iterations: [1, 100],
   patience: [1, 200], tau1: [1, 100], tau2: [1, 200], max_trial: [1, 40], max_cycle: [50, 20000], seed: [0, 2 ** 30],
-  zts_images: [16, 750], zts_iterations: [1, 20000]};
+  zts_images: [16, 750], zts_iterations: [1, 20000], dtw_iterations: [1, 30]};
 
 const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isNumber = v => typeof v === 'number';
@@ -81,15 +100,16 @@ const isNumber = v => typeof v === 'number';
 /** A complete, checked configuration; throws an Error naming the first problem. */
 export function validate(values) {
   if (!isObject(values)) throw Error('Configuration must be an object');
-  if (!Object.hasOwn(POTENTIALS, values.potential)) throw Error('Choose a supported potential');
-  if (!Object.hasOwn(PRESETS, values.preset ?? 'quick')) throw Error('Unknown preset');
-  const config = defaults(values.potential, values.preset ?? 'quick');
+  if (typeof values.potential !== 'string' || !Object.hasOwn(POTENTIALS, values.potential)) throw Error('Choose a supported potential');
+  if (typeof (values.preset ?? 'quick') !== 'string' || !Object.hasOwn(PRESETS, values.preset ?? 'quick')) throw Error('Unknown preset');
+  const config = defaults(values.potential, values.preset ?? 'quick', values.protocol ?? null);
   const unknown = Object.keys(values).filter(k => !Object.hasOwn(config, k)).sort();
   if (unknown.length) throw Error('Unknown parameters: ' + unknown.join(', '));
   Object.assign(config, structuredCopy(values));
+  config.preset = values.preset ?? 'quick';
   for (const [key, allowed] of [['protocol', PROTOCOLS], ['consensus_mode', CONSENSUS_MODES], ['integrator', INTEGRATORS],
-    ['channel', CHANNELS], ['cv_mode', CV_MODES], ['consensus_fit', CONSENSUS_FITS], ['network_init', NETWORK_INITS]])
-    if (!Object.hasOwn(allowed, config[key])) throw Error(`${key} must be one of: ` + Object.keys(allowed).join(', '));
+    ['channel', CHANNELS], ['cv_mode', CV_MODES], ['consensus_fit', CONSENSUS_FITS], ['network_init', NETWORK_INITS], ['alignment', ALIGNMENTS]])
+    if (typeof config[key] !== 'string' || !Object.hasOwn(allowed, config[key])) throw Error(`${key} must be one of: ` + Object.keys(allowed).join(', '));
   for (const [key, [lo, hi]] of Object.entries({...RANGES, ...INTEGERS})) {
     const x = config[key];
     if (!isNumber(x) || !Number.isFinite(x) || x < lo || x > hi) throw Error(`${key} must be between ${lo} and ${hi}`);
@@ -104,6 +124,8 @@ export function validate(values) {
     if (!inside(x)) throw Error(`${key} must be inside the displayed domain`);
   }
   if (Math.hypot(config.start[0] - config.end[0], config.start[1] - config.end[1]) < .2) throw Error('Start and end must be separated by at least 0.2 nm');
+  if (config.alignment === 'dtw' && config.dtw_trim_radius_nm >= .5 * Math.hypot(config.start[0] - config.end[0], config.start[1] - config.end[1]))
+    throw Error('DTW basin radius must be less than half the endpoint separation (0 disables trimming)');
   if (config.initial_path !== null) {
     const g = config.initial_path;
     if (!Array.isArray(g) || g.length < 2 || g.length > 400 || g.some(q => !Array.isArray(q) || q.length !== 2 || q.some(v => !isNumber(v))))
@@ -202,8 +224,10 @@ export function checkPayload(ensemble, path, potential, config) {
 
 /* ---------------------------------------------------------------- protocol */
 
-export const principalCurve = s => new PrincipalCurve({n_images: s.principal_images, lam: s.principal_lam,
-  n_iter: s.principal_iterations, tol: s.principal_tol});
+export const principalCurve = s => s.alignment === 'dtw'
+  ? new TemporalPrincipalCurve({n_images: s.principal_images, lam: s.principal_lam,
+    n_iter: Math.min(s.principal_iterations ?? 50, s.dtw_iterations ?? 10), tol: s.principal_tol, window: s.dtw_window, trim_radius: s.dtw_trim_radius_nm})
+  : new PrincipalCurve({n_images: s.principal_images, lam: s.principal_lam, n_iter: s.principal_iterations, tol: s.principal_tol});
 
 /** Initial path from one trajectory: equal arc-length resampling, endpoints pinned. */
 export function trajectoryPath(trajectory, start, end, nodes) {
@@ -225,6 +249,13 @@ export function makeCv(path, settings) { return new PathCV(path, settings.lambda
  * Returns {trajectories (arrived only), reports, all (every walker's trajectory)}.
  */
 export function sampleEnsemble(engine, start, end, settings, name, seed, {cv = null, cvSettings = null, onProgress, onCycle, log} = {}) {
+  const steps = sampleEnsembleSteps(engine, start, end, settings, name, seed, {cv, cvSettings, onProgress, onCycle, log});
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+function* sampleEnsembleSteps(engine, start, end, settings, name, seed, {cv = null, cvSettings = null, onProgress, onCycle, onReady, log} = {}) {
   const trajectories = [], reports = [], all = [];
   for (let walker = 0; walker < settings.walkers; walker++) {
     const walkerSeed = seed + walker;
@@ -245,28 +276,38 @@ export function sampleEnsemble(engine, start, end, settings, name, seed, {cv = n
       else if (cvSettings.cv_mode === 'target') phases = [target];
       else phases = [[zCapped(escapeMetric(project(live[0])), cap), switched], target];
     }
-    let point = live[0];
-    for (let phase = 0; phase < phases.length; phase++) {
-      if (used >= settings.max_cycle) break;
-      const [metric, reached] = phases[phase];
-      const watched = p => { live.push(p); onCycle?.(walker, live); return reached(p); };
-      const run = runDriver(engine, project, metric, watched, state, {sigma: settings.sigma, seed: walkerSeed + 100000 * phase,
-        tau1: settings.tau1, tau2: settings.tau2, maxTrial: settings.max_trial, maxCycle: settings.max_cycle - used});
-      used += run.cycles;
-      if (run.frames.length) point = run.frames.at(-1);
-      if (!run.frames.length || !reached(point)) break;
-      if (phase < phases.length - 1) { state = run.state; switchCycle = used; }
-    }
-    const success = !!(used && arrived(point));
+    let point = live[0], failure = null;
+    try {
+      for (let phase = 0; phase < phases.length; phase++) {
+        if (used >= settings.max_cycle) break;
+        const [metric, reached] = phases[phase];
+        const watched = p => { live.push(p); onCycle?.(walker, live); return reached(p); };
+        const run = runDriver(engine, project, metric, watched, state, {sigma: settings.sigma, seed: walkerSeed + 100000 * phase,
+          tau1: settings.tau1, tau2: settings.tau2, maxTrial: settings.max_trial, maxCycle: settings.max_cycle - used});
+        used += run.cycles;
+        if (run.frames.length) point = run.frames.at(-1);
+        if (!run.frames.length || !reached(point)) break;
+        if (phase < phases.length - 1) { state = run.state; switchCycle = used; }
+      }
+    } catch (e) { failure = e; point = live.at(-1); used = live.length - 1; }
+    const success = !failure && !!(used && arrived(point));
     const trajectory = live;
     const report = {walker, seed: walkerSeed, arrived: success, cycles: used, switch_cycle: switchCycle,
+      arrival_criterion: cv === null ? 'cartesian_radius' : cvSettings.cv_mode === 's' ? 's_only' : 's_and_abs_z',
       product_distance_nm: Math.hypot(point[0] - end[0], point[1] - end[1]), final_cv: project(point),
       lambda_value: cv === null ? null : cv.lam,
       max_z_nm2: cv === null ? null : Math.max(...trajectory.map(p => Math.abs(cv.compute(p)[1])))};
+    if (failure) report.error = String(failure.message || failure);
     reports.push(report); all.push(trajectory);
+    onReady?.(report, trajectory);
+    yield {type: 'walker', report, trajectory};
     onProgress?.(report, trajectory);
     if (success) trajectories.push(trajectory);
     log?.(`${name}: walker ${walker + 1}/${settings.walkers}, arrived=${success}, cycles=${used}`);
+    if (failure) {
+      failure.ensemble = {reports, trajectories: all};
+      throw failure;
+    }
   }
   if (trajectories.length < settings.min_arrivals) {
     const e = Error(`${name}: ${trajectories.length} arrivals; need ${settings.min_arrivals}. Diagnostics saved.`);
@@ -283,21 +324,46 @@ export function sampleEnsemble(engine, start, end, settings, name, seed, {cv = n
  * 'warm') or 'spline' (the same objective minimised directly). Returns {path, smooth, labels, fit,
  * weights}; endpoints are pinned. fit = {method, epochs, ms, loss}.
  */
-export function representative(trajectories, start, end, settings, seed, potential = null, init = null) {
-  const pc = principalCurve(settings), smooth = trajectories.map(t => pc.fit(t));
+export function representative(trajectories, start, end, settings, seed, potential = null, init = null, onFit = null) {
+  const pc = principalCurve(settings), removedFrames = [];
+  const smooth = trajectories.map(t => { const curve = pc.fit(t); removedFrames.push(pc.removed || 0); return curve; });
   const labels = settings.channel === 'largest' ? channels(smooth, settings.channel_gap_nm, potential) : smooth.map(() => 0);
   const fitted = smooth.filter((_, i) => labels[i] === 0), begun = Date.now();
+  const removed = removedFrames.reduce((sum, count, i) => sum + (labels[i] === 0 ? count : 0), 0);
+  const targets = consensusTargets(fitted, 100, settings.consensus_mode, {start, end,
+    alignment: settings.alignment || 'arc', dtw_window: settings.dtw_window, dtw_iterations: settings.dtw_iterations});
+  const smoothness = settings.alignment === 'dtw'
+    ? Math.max(settings.smoothness_weight, settings.dtw_smoothness ?? 3000) : settings.smoothness_weight;
   const spline = (settings.consensus_fit || 'neural') === 'spline';
   const model = spline ? new SplineConsensus({grid: Math.max(1024, 2 * settings.nodes), smoothing: settings.spline_smoothing || null})
     : new EnsemblePathRefiner({hidden_dim: settings.hidden_dim, seed, init: (settings.network_init || 'random') === 'warm' ? init : null});
+  let lastUpdate = -Infinity;
+  const report = (epoch, loss, force = false) => {
+    if (!onFit || (!force && Date.now() - lastUpdate < LIVE_INTERVAL_MS)) return;
+    lastUpdate = Date.now();
+    onFit({epoch, epochs: spline ? 0 : settings.epochs, loss,
+      fit_path: decimate(model.transform(Math.min(settings.nodes, 150)), 150)});
+  };
   model.fit(fitted, {epochs: settings.epochs, start, end, lr: settings.lr, patience: settings.patience,
-    smoothness_weight: settings.smoothness_weight, consensus_mode: settings.consensus_mode});
+    smoothness_weight: smoothness, consensus_mode: settings.consensus_mode, targets,
+    onEpoch: (epoch, loss) => report(epoch + 1, loss)});
   const ms = Date.now() - begun;
-  const loss = consensusLoss(ts => model.at(ts), consensusTargets(fitted, 100, settings.consensus_mode), settings.smoothness_weight).loss;
+  const lossWeight = spline ? model.lambda : smoothness;
+  const loss = consensusLoss(ts => model.at(ts), targets, lossWeight).loss;
+  const predicted = model.at(linspace(0, 1, targets.n));
+  const errors = predicted.map((p, i) => Math.hypot(p[0] - targets.consensus[i][0], p[1] - targets.consensus[i][1]));
+  const rms_nm = Math.sqrt(errors.reduce((s, error) => s + error * error, 0) / errors.length);
   const path = model.transform(settings.nodes);
   path[0] = [...start]; path[path.length - 1] = [...end];
+  report(model.epochs, loss, true);
   return {path, smooth, labels, epochs: model.epochs, weights: spline ? init : model.weights(),
-    fit: {method: spline ? 'spline' : `neural (${model.warm && !spline ? 'warm' : 'random'} start)`, epochs: model.epochs, ms, loss}};
+    fit: {method: spline ? 'spline' : `neural (${model.warm && !spline ? 'warm' : 'random'} start)`, epochs: model.epochs, ms, loss,
+      rms_nm, max_error_nm: Math.max(...errors), initial_loss: model.initial_loss ?? null,
+      alignment: settings.alignment || 'arc', smoothness_weight: lossWeight, aligned_target: decimate(targets.consensus, 100),
+      temporal: targets.temporal ? {iterations: targets.temporal.iterations, medoid: targets.temporal.medoid,
+        dtw_rms_nm: targets.temporal.dtw_rms_nm, residence_frames_removed: removed} : null,
+      best_epoch: model.best_epoch ?? null, stopping_reason: model.stopping_reason ?? 'direct solve',
+      lr_reductions: model.lr_reductions ?? 0}};
 }
 
 /**
@@ -310,7 +376,7 @@ class LiveFeed {
     Object.assign(this, {send, interval, pc: principalCurve(config), last: 0, state: null});
   }
   begin(label, driving = null) {
-    this.state = {label, driving: driving === null ? null : decimate(driving, 300), done: [], current: null, seq: 0};
+    this.state = {label, mode: 'sampling', driving: driving === null ? null : decimate(driving, 300), done: [], current: null, seq: 0};
     this.write();
   }
   write() { this.state.seq++; this.last = Date.now(); this.send(structuredCopy(this.state)); }
@@ -323,6 +389,12 @@ class LiveFeed {
     this.state.current = null;
     this.write();
   }
+  beginFit(label, driving, method, alignment) {
+    Object.assign(this.state, {label, mode: 'fit', method, alignment, current: null,
+      driving: driving ? decimate(driving, 300) : null, epoch: 0, epochs: 0, loss: null, fit_path: null});
+    this.write();
+  }
+  fit(progress) { Object.assign(this.state, progress); this.write(); }
   close() { this.send(null); }
 }
 
@@ -333,10 +405,38 @@ class LiveFeed {
  * consensus and smoothed curves, the ZTS string). Returns {data, arrays}.
  */
 export function runProtocol(rawConfig, hooks = {}) {
+  const steps = protocolSteps(rawConfig, hooks);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** Same computation, with optional walker/ensemble display acknowledgements before fitting. */
+export async function runProtocolAsync(rawConfig, hooks = {}) {
+  const steps = protocolSteps(rawConfig, hooks);
+  try {
+    let step = steps.next();
+    while (!step.done) {
+      if (step.value.type === 'ensemble') await hooks.ensemble?.(step.value);
+      else await hooks.walker?.(step.value);
+      step = steps.next();
+    }
+    return step.value;
+  } finally { steps.return(); }
+}
+
+function* protocolSteps(rawConfig, hooks = {}) {
   const config = validate(rawConfig), begun = Date.now(), noop = () => {};
   const send = {status: hooks.status || noop, save: hooks.save || noop, live: hooks.live || noop, log: hooks.log || noop};
   const name = `${POTENTIALS[config.potential].name} · ${PRESETS[config.preset].toLowerCase()} run`;
-  const data = {config, surface: surface(config), stages: [], zts: null, name};
+  const data = {config, surface: surface(config), stages: [], zts: null, name,
+    scientific_notes: {sampling: 'Biased trial selection with repeated velocity draws; no unbiased kinetics or equilibrium populations.',
+      playback: 'Interpolation of committed cycle endpoints; no physical-time interpretation.',
+      energy: 'Potential energy relative to the configured start, not free energy.',
+      path_cv: 's is dimensionless; z is an unnormalised soft minimum of squared distances in nm^2 and can be negative.',
+      cv_metric: 'Euclidean norm of numerical [s,z] coordinates in the stated units, a heuristic selection score, not an energy.',
+      fitting: 'Geometric consensus and DTW do not minimise potential energy or guarantee channel topology.',
+      relaxation: 'ZTS convergence means small image updates; inspect normal-gradient residual and image/timestep resolution.'}};
   const arrays = {initial: null, ensembles: {}, iterations: [], zts: null, fits: null};
   const status = {status: 'running', phase: 'setup', iteration: 0, walker: 0, walkers: config.discovery_walkers};
   const update = values => { Object.assign(status, values); status.elapsed = round((Date.now() - begun) / 1000, 1); send.status({...status}); };
@@ -344,16 +444,26 @@ export function runProtocol(rawConfig, hooks = {}) {
   update({});
   const live = new LiveFeed(send.live, config, hooks.liveIntervalMs ?? LIVE_INTERVAL_MS);
   const progress = (r, raw) => { live.finished(r, raw); update({walker: r.walker + 1, last_arrived: r.arrived, cycles: r.cycles}); };
-  const sample = (settings, key, seed, cv = null) => {
+  const sample = function* (settings, key, seed, cv = null) {
     try {
-      const e = sampleEnsemble(engine, start, end, settings, key, seed, {cv, cvSettings: cvs, onProgress: progress,
-        onCycle: (w, f) => live.cycle(w, f), log: send.log});
+      const e = yield* sampleEnsembleSteps(engine, start, end, settings, key, seed, {cv, cvSettings: cvs, onProgress: progress,
+        onCycle: (w, f) => live.cycle(w, f), log: send.log, onReady: (report, trajectory) => {
+          const checkpoint = arrays.ensembles[key] ??= {reports: [], trajectories: []};
+          checkpoint.reports.push(report); checkpoint.trajectories.push(trajectory);
+          save();
+        }});
       arrays.ensembles[key] = {reports: e.reports, trajectories: e.all};
+      // Preserve the sampled ensemble even if the subsequent consensus fit is interrupted.
+      save();
+      yield {type: 'ensemble', label: live.state.label, reports: e.reports, trajectories: e.all};
       return e;
     } catch (err) {
-      if (err.ensemble) { arrays.ensembles[key] = err.ensemble; save(); }
+      if (err.ensemble) {
+        arrays.ensembles[key] = err.ensemble; save();
+        yield {type: 'ensemble', label: live.state.label, reports: err.ensemble.reports, trajectories: err.ensemble.trajectories};
+      }
       throw err;
-    }
+    } finally { live.close(); }
   };
 
   const potential = potentialFor(config);
@@ -361,8 +471,19 @@ export function runProtocol(rawConfig, hooks = {}) {
   const start = [...config.start], end = [...config.end];
   const consensus = {};
   for (const k of ['principal_images', 'principal_lam', 'principal_iterations', 'principal_tol', 'hidden_dim', 'epochs', 'lr',
-    'patience', 'smoothness_weight', 'nodes', 'channel', 'channel_gap_nm', 'consensus_mode', 'consensus_fit', 'network_init', 'spline_smoothing']) consensus[k] = config[k];
+    'patience', 'smoothness_weight', 'nodes', 'channel', 'channel_gap_nm', 'consensus_mode', 'consensus_fit', 'network_init', 'spline_smoothing',
+    'alignment', 'dtw_window', 'dtw_iterations', 'dtw_trim_radius_nm', 'dtw_smoothness']) consensus[k] = config[k];
   let weights = null;   // the last network's parameters, for a warm start
+  const fitEnsemble = (label, trajectories, seed, driving, init, iteration) => {
+    update({phase: 'consensus', iteration, fit_label: label, epoch: 0, epochs: config.epochs, loss: null});
+    live.beginFit(label, driving, config.consensus_fit, config.alignment);
+    try {
+      return representative(trajectories, start, end, consensus, seed, potential, init, hooks.live || hooks.status ? p => {
+        live.fit(p);
+        update({epoch: p.epoch, epochs: p.epochs, loss: p.loss});
+      } : null);
+    } finally { live.close(); }
+  };
   const surfaceProtocol = config.protocol === 'surface';
   const cvs = {};
   for (const k of ['lambda_scale', 'hybrid_switch_s', 's_tolerance', 'z_tolerance_nm2', 'cv_mode', 'z_cap_nm2']) cvs[k] = config[k];
@@ -370,12 +491,16 @@ export function runProtocol(rawConfig, hooks = {}) {
   for (const k of ['walkers', 'min_arrivals', 'tau1', 'tau2', 'max_trial', 'max_cycle', 'sigma']) common[k] = config[k];
   // Fixed discovery and first-ensemble settings of each protocol (documented in the README).
   let discovery, first;
-  if (surfaceProtocol) {   // surface_generation.yaml: one trajectory, tau1 2, tau2 4, 10 trials
-    discovery = {...common, walkers: config.discovery_walkers, min_arrivals: 1, tau1: 2, tau2: 4, max_trial: 10, max_cycle: 15000, sigma: .1, arrival_radius_nm: .12};
+  if (surfaceProtocol || config.potential === 'wolfe_quapp') {
+    // WQ keeps its exploratory Brownian discovery sampler in both protocols; whole-path
+    // mode fits multiple arrivals instead of resampling a single trajectory.
+    discovery = {...common, walkers: config.discovery_walkers, min_arrivals: surfaceProtocol ? 1 : Math.min(2, config.discovery_walkers),
+      tau1: 2, tau2: 4, max_trial: 10, max_cycle: 15000, sigma: .1, arrival_radius_nm: .12};
     first = common;
   } else {
     discovery = {...common, walkers: config.discovery_walkers, min_arrivals: Math.min(2, config.discovery_walkers), tau1: 5, tau2: 2,
       max_trial: 20, max_cycle: 5000, sigma: .1, arrival_radius_nm: .15};
+    // Müller–Brown and three-hole retain their original first-ensemble settings.
     first = {...common, tau1: 5, tau2: 10, max_trial: 5, sigma: 1e-6};
   }
 
@@ -387,28 +512,26 @@ export function runProtocol(rawConfig, hooks = {}) {
     update({phase: 'discovery'});
     engine.setTemperature(config.discovery_temperature_K);
     live.begin('Discovery');
-    const ens = sample(discovery, 'discovery', config.seed);
+    const ens = yield* sample(discovery, 'discovery', config.seed);
     engine.setTemperature(config.temperature_K);
     update({phase: 'smoothing'});
-    let smooth = null, labels = null;
-    if (surfaceProtocol) path = trajectoryPath(ens.trajectories[0], start, end, config.nodes);   // the first arrival is the initial path
-    else {
-      const rep = representative(ens.trajectories, start, end, consensus, config.seed, potential);
-      ({path, smooth, labels, weights} = rep);
-      arrays.fits = [{label: 'Discovery', ...rep.fit}];
-    }
+    // Discovery uses the same smoothing and fit pipeline even with one arrival.
+    const rep = fitEnsemble('Discovery', ens.trajectories, config.seed, null, null, 0);
+    const {smooth, labels} = rep;
+    ({path, weights} = rep);
+    arrays.fits = [{label: 'Discovery', ...rep.fit}];
     data.stages.push(stagePayload('Discovery', arrays.ensembles.discovery, path, path, potential, config, smooth, labels));
-    if (arrays.fits) data.stages.at(-1).fit = arrays.fits[0];
+    data.stages.at(-1).fit = arrays.fits[0];
   }
   arrays.initial = path;
   save();
   update({phase: 'sampling', walker: 0, walkers: config.walkers});
   live.begin('Iteration 1', path);
-  let ensemble = sample(first, 'first_ensemble', config.seed + 1000, makeCv(path, cvs));
+  let ensemble = yield* sample(first, 'first_ensemble', config.seed + 1000, makeCv(path, cvs));
   for (let iteration = 0; iteration < config.iterations; iteration++) {
-    update({phase: 'consensus', iteration: iteration + 1, walker: 0});
     const previous = path;
-    const rep = representative(ensemble.trajectories, start, end, consensus, config.seed + iteration + 1, potential, weights);
+    const rep = fitEnsemble(`Iteration ${iteration + 1}`, ensemble.trajectories, config.seed + iteration + 1,
+      previous, weights, iteration + 1);
     path = rep.path; weights = rep.weights;
     const source = iteration === 0 ? 'first_ensemble' : `ensemble_${String(iteration).padStart(2, '0')}`;
     data.stages.push(stagePayload(`Iteration ${iteration + 1}`, arrays.ensembles[source], path, previous, potential, config, rep.smooth, rep.labels));
@@ -420,12 +543,11 @@ export function runProtocol(rawConfig, hooks = {}) {
     // The last ensemble feeds no consensus: it checks that walkers still arrive on the final path,
     // so it never aborts the run and is shown as its own stage.
     live.begin(last ? 'Final check' : `Iteration ${iteration + 2}`, path);
-    ensemble = sample(last ? {...common, min_arrivals: 0} : common, `ensemble_${String(iteration + 1).padStart(2, '0')}`,
+    ensemble = yield* sample(last ? {...common, min_arrivals: 0} : common, `ensemble_${String(iteration + 1).padStart(2, '0')}`,
       config.seed + 2000 + 100 * iteration, makeCv(path, cvs));
   }
   data.stages.push(checkPayload(arrays.ensembles[`ensemble_${String(config.iterations).padStart(2, '0')}`], path, potential, config));
   save();
-  live.close();
   update({phase: 'relaxation'});
   const {path: zts, info} = zeroTemperatureString(path, potential, {n_images: config.zts_images, dt: config.zts_dt,
     n_iter: config.zts_iterations, tol: config.zts_tolerance});
@@ -445,12 +567,20 @@ export function structuredCopy(v) {
 export function roundArrays(arrays) {
   const r = p => p && roundPts(p, 6);
   return {initial: r(arrays.initial), zts: r(arrays.zts),
+    fits: arrays.fits,
     ensembles: Object.fromEntries(Object.entries(arrays.ensembles).map(([k, e]) => [k, {reports: e.reports, trajectories: e.trajectories.map(r)}])),
     iterations: arrays.iterations.map(it => ({...it, path: r(it.path), previous: r(it.previous), smooth: it.smooth.map(r)}))};
 }
 
 export function catalog() {
-  const d = {};
-  for (const p of Object.keys(POTENTIALS)) { d[p] = {}; for (const k of Object.keys(PRESETS)) d[p][k] = defaults(p, k); }
-  return {potentials: POTENTIALS, presets: PRESETS, defaults: d};
+  const d = {}, profiles = {};
+  for (const p of Object.keys(POTENTIALS)) {
+    d[p] = {}; profiles[p] = {};
+    for (const k of Object.keys(PRESETS)) d[p][k] = defaults(p, k);
+    for (const protocol of Object.keys(PROTOCOLS)) {
+      profiles[p][protocol] = {};
+      for (const k of Object.keys(PRESETS)) profiles[p][protocol][k] = defaults(p, k, protocol);
+    }
+  }
+  return {potentials: POTENTIALS, presets: PRESETS, defaults: d, protocol_defaults: profiles};
 }
